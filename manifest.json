@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "Note Explorer",
+  "version": "0.1.0",
+  "description": "Search and write standalone notes from a single field, in the manner of Notational Velocity.",
+  "applications": {
+    "zotero": {
+      "id": "note-explorer@local.zotero.plugins",
+      "update_url": "https://updates.invalid/zotero-note-explorer/updates.json",
+      "strict_min_version": "10.0",
+      "strict_max_version": "10.*"
+    }
+  }
+}

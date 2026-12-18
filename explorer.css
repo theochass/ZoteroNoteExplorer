@@ -1,0 +1,357 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* ---- Main window ---------------------------------------------------------- */
+
+/* Icons are set from the script: this stylesheet may not link to chrome:// images. */
+#znx-open {
+  fill: currentColor;
+  -moz-context-properties: fill, fill-opacity;
+}
+
+/* The context pane belongs to reader and note tabs. */
+:root[znx-active] #zotero-context-pane,
+:root[znx-active] #zotero-context-splitter {
+  display: none !important;
+}
+
+/* ---- Tab ------------------------------------------------------------------ */
+
+#znx-root {
+  --znx-accent: var(--color-accent, #4072e5);
+  --znx-accent-text: var(--color-accent-text, #fff);
+  --znx-divider: var(--color-panedivider, #dadada);
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--material-background, #fff);
+  color: var(--fill-primary, #222);
+  font-size: 13px;
+}
+
+.znx-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px 8px 12px;
+  background: var(--material-toolbar, #f6f6f6);
+  border-bottom: 1px solid var(--znx-divider);
+}
+
+.znx-search {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  box-sizing: border-box;
+  padding: 0 6px 0 9px;
+  border: 1px solid var(--fill-quarternary, rgba(0, 0, 0, .1));
+  border-radius: 7px;
+  background: var(--material-background, #fff);
+}
+
+.znx-img {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  fill: var(--fill-secondary, #777);
+  -moz-context-properties: fill, fill-opacity;
+  pointer-events: none;
+}
+
+.znx-search:focus-within {
+  border-color: var(--znx-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--znx-accent) 30%, transparent);
+}
+
+.znx-query {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  outline: none;
+  appearance: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+}
+
+.znx-query::placeholder {
+  color: var(--fill-secondary, #777);
+  opacity: .8;
+}
+
+.znx-hint {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--znx-accent);
+  color: var(--znx-accent-text);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.znx-count {
+  flex: none;
+  color: var(--fill-secondary, #777);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.znx-hint[hidden],
+.znx-clear[hidden] {
+  display: none;
+}
+
+.znx-icon {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  appearance: none;
+  background: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.znx-icon:hover {
+  background-color: var(--fill-quinary, rgba(0, 0, 0, .05));
+}
+
+.znx-icon:active {
+  background-color: var(--fill-quarternary, rgba(0, 0, 0, .1));
+}
+
+.znx-icon:focus-visible {
+  outline: 2px solid var(--znx-accent);
+  outline-offset: -2px;
+}
+
+.znx-clear {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+}
+
+.znx-body {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+#znx-root[data-layout="stack"] .znx-body {
+  flex-direction: column;
+}
+
+/* ---- List ------------------------------------------------------------------ */
+
+.znx-list-pane {
+  flex: 0 0 320px;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  background: var(--material-sidepane, #f2f2f2);
+}
+
+.znx-list {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  outline: none;
+}
+
+.znx-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.znx-row {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
+  display: grid;
+  column-gap: 10px;
+  cursor: default;
+  user-select: none;
+  border-bottom: 1px solid var(--fill-quinary, rgba(0, 0, 0, .05));
+}
+
+.znx-title {
+  overflow: hidden;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.znx-title.znx-untitled {
+  font-style: italic;
+  font-weight: 400;
+  color: var(--fill-secondary, #777);
+}
+
+.znx-date {
+  color: var(--fill-secondary, #777);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.znx-excerpt {
+  overflow: hidden;
+  color: var(--fill-secondary, #777);
+  font-size: 12px;
+}
+
+.znx-row mark {
+  border-radius: 2px;
+  background: var(--accent-highlight, rgba(255, 224, 0, .5));
+  color: inherit;
+}
+
+/* Side by side: title and date, then two lines of text. */
+#znx-root[data-layout="side"] .znx-row {
+  height: 66px;
+  padding: 8px 12px 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: 18px 32px;
+}
+
+#znx-root[data-layout="side"] .znx-excerpt {
+  grid-column: 1 / -1;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-height: 16px;
+}
+
+/* Stacked: one line per note, as in Notational Velocity. */
+#znx-root[data-layout="stack"] .znx-row {
+  height: 28px;
+  padding: 0 12px;
+  grid-template-columns: minmax(140px, 34%) minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+#znx-root[data-layout="stack"] .znx-title { grid-area: 1 / 1; }
+#znx-root[data-layout="stack"] .znx-excerpt { grid-area: 1 / 2; line-height: 18px; white-space: nowrap; text-overflow: ellipsis; }
+#znx-root[data-layout="stack"] .znx-date { grid-area: 1 / 3; }
+
+/* The selection is accent-coloured while the keyboard drives the list, and
+   quiet while the note itself is being written. */
+.znx-row.znx-selected {
+  background: var(--fill-quarternary, rgba(0, 0, 0, .1));
+}
+
+#znx-root:not([data-focus="editor"]) .znx-row.znx-selected {
+  background: var(--znx-accent);
+  color: var(--znx-accent-text);
+}
+
+#znx-root:not([data-focus="editor"]) .znx-row.znx-selected :is(.znx-date, .znx-excerpt, .znx-untitled) {
+  color: inherit;
+  opacity: .85;
+}
+
+#znx-root:not([data-focus="editor"]) .znx-row.znx-selected mark {
+  background: rgba(255, 255, 255, .3);
+}
+
+/* ---- Splitter and editor -------------------------------------------------- */
+
+.znx-splitter {
+  flex: 0 0 1px;
+  position: relative;
+  z-index: 1;
+  background: var(--znx-divider);
+}
+
+.znx-splitter::after {
+  content: "";
+  position: absolute;
+  inset: 0 -4px;
+  cursor: col-resize;
+}
+
+#znx-root[data-layout="stack"] .znx-splitter::after {
+  inset: -4px 0;
+  cursor: row-resize;
+}
+
+.znx-editor-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  background: var(--material-background, #fff);
+}
+
+.znx-dragging .znx-editor-pane {
+  pointer-events: none;
+}
+
+#znx-root note-editor.znx-editor {
+  flex: 1;
+  min-height: 0;
+  height: auto;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Hidden, not removed: the editor's frame keeps its document. */
+#znx-root[data-note="none"] note-editor.znx-editor {
+  visibility: hidden;
+}
+
+.znx-empty {
+  position: absolute;
+  inset: 0;
+  display: none;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 32px;
+  text-align: center;
+  color: var(--fill-secondary, #777);
+}
+
+#znx-root[data-note="none"] .znx-empty {
+  display: flex;
+}
+
+.znx-empty-title {
+  max-width: 520px;
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.znx-empty-text {
+  max-width: 520px;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-line;
+}

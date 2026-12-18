@@ -1,0 +1,265 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Pure text and search helpers, shared with the dependency-free tests. */
+var NoteSearch = (() => {
+  const MARKS = /\p{M}+/gu;
+  const NON_ASCII = /[^\x00-\x7f]/;
+
+  // Characters whose search form is not their compatibility decomposition.
+  // Typographic quotes, dashes and spaces fold to what a keyboard types, so
+  // that "l'insupportable" finds "l’insupportable".
+  const SPECIAL = new Map(Object.entries({
+    "œ": "oe", "Œ": "oe", "æ": "ae", "Æ": "ae", "ß": "ss", "ẞ": "ss",
+    "ø": "o", "Ø": "o", "ł": "l", "Ł": "l", "đ": "d", "Đ": "d", "ð": "d", "Ð": "d", "þ": "th", "Þ": "th",
+    "’": "'", "‘": "'", "ʼ": "'", "‛": "'", "′": "'", "´": "'",
+    "“": "\"", "”": "\"", "„": "\"", "‟": "\"", "«": "\"", "»": "\"", "″": "\"",
+    "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-", "―": "-", "−": "-",
+    "\u00a0": " ", "\u2007": " ", "\u2009": " ", "\u200a": " ", "\u202f": " ", "\u3000": " "
+  }));
+  const foldCache = new Map();
+
+  function foldChar(ch) {
+    let folded = foldCache.get(ch);
+    if (folded !== undefined) return folded;
+    folded = SPECIAL.get(ch);
+    if (folded === undefined) {
+      folded = ch.normalize("NFKD").replace(MARKS, "").toLowerCase().normalize("NFKD").replace(MARKS, "");
+    }
+    if (foldCache.size < 20000) foldCache.set(ch, folded);
+    return folded;
+  }
+
+  // Width in UTF-16 units of the character starting at index.
+  function charSize(text, index) {
+    let code = text.charCodeAt(index);
+    if (code < 0xd800 || code > 0xdbff || index + 1 >= text.length) return 1;
+    let next = text.charCodeAt(index + 1);
+    return next >= 0xdc00 && next <= 0xdfff ? 2 : 1;
+  }
+
+  const LATIN1 = ("nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr deg plusmn "
+    + "sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest Agrave Aacute Acirc "
+    + "Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute "
+    + "Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig agrave aacute acirc atilde auml "
+    + "aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde "
+    + "ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml").split(" ");
+  const ENTITIES = new Map(LATIN1.map((name, index) => [name, 160 + index]));
+  for (let [name, code] of Object.entries({
+    amp: 38, lt: 60, gt: 62, quot: 34, apos: 39, OElig: 338, oelig: 339, Scaron: 352, scaron: 353, Yuml: 376,
+    circ: 710, tilde: 732, ensp: 8194, emsp: 8195, thinsp: 8201, zwnj: 8204, zwj: 8205, ndash: 8211, mdash: 8212,
+    lsquo: 8216, rsquo: 8217, sbquo: 8218, ldquo: 8220, rdquo: 8221, bdquo: 8222, dagger: 8224, Dagger: 8225,
+    bull: 8226, hellip: 8230, permil: 8240, prime: 8242, Prime: 8243, lsaquo: 8249, rsaquo: 8250, euro: 8364,
+    trade: 8482, larr: 8592, uarr: 8593, rarr: 8594, darr: 8595, harr: 8596, minus: 8722, infin: 8734,
+    asymp: 8776, ne: 8800, le: 8804, ge: 8805
+  })) ENTITIES.set(name, code);
+
+  function decodeEntity(match, body) {
+    let code;
+    if (body[0] === "#") {
+      code = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+    }
+    else code = ENTITIES.get(body);
+    if (!Number.isInteger(code) || code <= 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return match;
+    return String.fromCodePoint(code);
+  }
+
+  function mergeRanges(ranges) {
+    ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let merged = [];
+    for (let [start, end] of ranges) {
+      if (end <= start) continue;
+      let last = merged[merged.length - 1];
+      if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+      else merged.push([start, end]);
+    }
+    return merged;
+  }
+
+  // First index of map whose value is >= target (map is non-decreasing).
+  function lowerBound(map, target) {
+    let low = 0, high = map.length;
+    while (low < high) {
+      let middle = (low + high) >> 1;
+      if (map[middle] < target) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  }
+
+  return {
+    // Search form of a text: lower case, no diacritics, keyboard punctuation.
+    fold(text) {
+      text = String(text ?? "");
+      if (!NON_ASCII.test(text)) return text.toLowerCase();
+      let out = "", run = 0;
+      for (let index = 0; index < text.length; index++) {
+        if (text.charCodeAt(index) < 128) continue;
+        if (index > run) out += text.slice(run, index).toLowerCase();
+        let size = charSize(text, index);
+        out += foldChar(size === 1 ? text[index] : text.substr(index, size));
+        index += size - 1;
+        run = index + 1;
+      }
+      return run < text.length ? out + text.slice(run).toLowerCase() : out;
+    },
+
+    // The same search form, plus for every folded unit the index of the source
+    // character it came from; map[folded.length] is text.length. Folding can
+    // change lengths ("œ" becomes "oe", combining accents vanish), and this is
+    // what turns a match in the folded text back into a range to highlight.
+    foldMap(text) {
+      text = String(text ?? "");
+      let folded = "", map = [];
+      for (let index = 0; index < text.length;) {
+        let code = text.charCodeAt(index), size = 1, piece;
+        if (code < 128) piece = text[index].toLowerCase();
+        else {
+          size = charSize(text, index);
+          piece = foldChar(size === 1 ? text[index] : text.substr(index, size));
+        }
+        for (let unit = 0; unit < piece.length; unit++) map.push(index);
+        folded += piece;
+        index += size;
+      }
+      map.push(text.length);
+      return { folded, map };
+    },
+
+    // Plain text of a note: one line per block, single spaces, no markup.
+    htmlToText(html) {
+      if (!html) return "";
+      return String(html)
+        .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
+        .replace(/<!--[\s\S]*?-->/g, " ")
+        .replace(/<(?:br|hr)\b[^>]*>/gi, "\n")
+        .replace(/<\/(?:p|div|h[1-6]|li|ul|ol|blockquote|pre|tr|table|dt|dd|section|article|figure|figcaption)\s*>/gi, "\n")
+        .replace(/<\/(?:td|th)\s*>/gi, " ")
+        .replace(/<[^>]*>/g, "")
+        .replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g, decodeEntity)
+        .replace(/[^\S\n]+/g, " ")
+        .split("\n").map(line => line.trim()).filter(Boolean).join("\n");
+    },
+
+    // Prefix comparison ignores quotation marks and leading punctuation, so
+    // that typing mamie reaches « Mamie Fanta ».
+    prefixKey(folded) {
+      return folded.replace(/"/g, "").replace(/\s+/g, " ").trim().replace(/^[^\p{L}\p{N}]+/u, "");
+    },
+
+    // "2026-12-18 21:04:11" (UTC, as Zotero stores it) to epoch milliseconds.
+    sqlToTime(value) {
+      let match = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}):(\d{2}))?/.exec(String(value ?? ""));
+      if (!match) return 0;
+      return Date.UTC(+match[1], +match[2] - 1, +match[3], +(match[4] || 0), +(match[5] || 0), +(match[6] || 0));
+    },
+
+    // One searchable note. The title is its first line, as in Zotero.
+    entry({ id, key = "", note = "", added = 0, modified = 0, tags = [] }) {
+      let text = this.htmlToText(note);
+      let newline = text.indexOf("\n");
+      let title = newline < 0 ? text : text.slice(0, newline);
+      let body = newline < 0 ? "" : text.slice(newline + 1);
+      let titleFolded = this.fold(title);
+      return {
+        id, key, title, body, tags, added, modified, titleFolded,
+        titleKey: this.prefixKey(titleFolded),
+        haystack: titleFolded + "\n" + this.fold(body) + (tags.length ? "\n" + this.fold(tags.join("\n")) : "")
+      };
+    },
+
+    // Words are ANDed; "quoted words" must appear together.
+    parseQuery(raw) {
+      let folded = this.fold(String(raw ?? "").normalize("NFC")).replace(/\s+/g, " ").trim();
+      let terms = [];
+      for (let match of folded.matchAll(/"([^"]*)"?|([^\s"]+)/g)) {
+        let term = (match[1] ?? match[2]).trim();
+        if (term && !terms.includes(term)) terms.push(term);
+      }
+      // Longest first: the rarest term rejects a note soonest.
+      terms.sort((a, b) => b.length - a.length);
+      return { terms, key: this.prefixKey(folded) };
+    },
+
+    // -1: no match. 0: the title is the query. 1: the title starts with it.
+    // 2: every term is in the title. 3: found in the text or tags.
+    tier(entry, query) {
+      if (!query.terms.length) return 0;
+      for (let term of query.terms) if (!entry.haystack.includes(term)) return -1;
+      if (query.key && entry.titleKey.startsWith(query.key)) return entry.titleKey === query.key ? 0 : 1;
+      return query.terms.every(term => entry.titleFolded.includes(term)) ? 2 : 3;
+    },
+
+    // Matching notes, best title matches first, then in the chosen order.
+    // pinID keeps one note listed even if it stopped matching, so a note does
+    // not vanish from the list while it is being edited.
+    search(entries, query, { sort = "modified", pinID = null, collator = null } = {}) {
+      let searching = query.terms.length > 0;
+      let found = [];
+      for (let entry of entries) {
+        let tier = this.tier(entry, query);
+        if (tier < 0 && entry.id === pinID) tier = 3;
+        if (tier >= 0) found.push({ entry, tier });
+      }
+      let compare = collator ? (a, b) => collator.compare(a, b) : (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+      let order = sort === "title"
+        ? (a, b) => compare(a.titleFolded, b.titleFolded) || b.modified - a.modified
+        : sort === "added"
+          ? (a, b) => b.added - a.added
+          : (a, b) => b.modified - a.modified;
+      found.sort((a, b) => (searching ? a.tier - b.tier : 0) || order(a.entry, b.entry) || a.entry.id - b.entry.id);
+      let best = searching && query.key && found.length && found[0].tier <= 1 ? found[0].entry.id : null;
+      return { items: found.map(item => item.entry), best };
+    },
+
+    // Ranges [start, end) of text that match a term, between two offsets.
+    ranges(mapped, terms, from = 0, to = Infinity) {
+      let { folded, map } = mapped;
+      let ranges = [];
+      let first = lowerBound(map, from);
+      for (let term of terms) {
+        if (!term) continue;
+        for (let at = folded.indexOf(term, first); at >= 0; at = folded.indexOf(term, at + 1)) {
+          let start = map[at];
+          if (start >= to) break;
+          ranges.push([Math.max(start, from), Math.min(map[at + term.length], to)]);
+        }
+      }
+      return mergeRanges(ranges);
+    },
+
+    // Title text with the ranges to highlight.
+    title(entry, query) {
+      if (!query.terms.length || !entry.title) return { text: entry.title, ranges: [] };
+      entry._titleMap ||= this.foldMap(entry.title);
+      return { text: entry.title, ranges: this.ranges(entry._titleMap, query.terms) };
+    },
+
+    // A line of the note's text for the list: its beginning, or when searching
+    // the passage around the first match, with the ranges to highlight.
+    excerpt(entry, query, length = 180) {
+      let body = entry.body;
+      if (!body) return { text: "", ranges: [] };
+      let flat = text => text.replace(/\n/g, " ");
+      if (!query.terms.length) return { text: flat(body.slice(0, length)), ranges: [] };
+      entry._bodyMap ||= this.foldMap(body);
+      let { folded, map } = entry._bodyMap;
+      let first = -1;
+      for (let term of query.terms) {
+        let at = folded.indexOf(term);
+        if (at >= 0 && (first < 0 || at < first)) first = at;
+      }
+      let start = 0;
+      if (first >= 0 && map[first] > 40) {
+        let match = map[first];
+        start = match - 32;
+        // Begin on a word, without stepping past the match itself.
+        let space = body.slice(start, match).search(/\s/);
+        start = space >= 0 ? start + space + 1 : start;
+      }
+      let end = Math.min(body.length, start + length);
+      let prefix = start > 0 ? "… " : "";
+      let ranges = this.ranges(entry._bodyMap, query.terms, start, end)
+        .map(([from, to]) => [from - start + prefix.length, to - start + prefix.length]);
+      return { text: prefix + flat(body.slice(start, end)), ranges };
+    }
+  };
+})();

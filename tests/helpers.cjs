@@ -1,0 +1,329 @@
+/* Test doubles for Zotero and for the few DOM features the plugin uses. */
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const ROOT = path.join(__dirname, "..");
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function defaultPrefs() {
+  let prefs = new Map();
+  let pref = (name, value) => prefs.set(name.replace(/^extensions\.zotero\./, ""), value);
+  vm.runInNewContext(fs.readFileSync(path.join(ROOT, "prefs.js"), "utf8"), { pref });
+  return prefs;
+}
+
+// A miniature library database answering the two queries NoteStore sends.
+function createZotero({ libraries = [{ libraryID: 1, libraryType: "user", name: "My Library", editable: true }] } = {}) {
+  let rows = new Map(), nextID = 1, observers = new Map(), nextObserver = 1;
+  let prefs = defaultPrefs(), errors = [], queries = [];
+  let stamp = time => new Date(time).toISOString().slice(0, 19).replace("T", " ");
+  let inScope = (row, sql, params) => {
+    if (row.libraryID !== params[0] || row.type !== "note" || row.parentID != null || row.deleted) return false;
+    let only = /I\.itemID IN \(([\d,]*)\)/.exec(sql);
+    return !only || only[1].split(",").map(Number).includes(row.id);
+  };
+  let Zotero = {
+    locale: "fr-FR", isMac: true, rtl: false, errors, queries, rows,
+    logError(error) { errors.push(error); },
+    ItemTypes: { getID: name => (name === "note" ? 28 : 1) },
+    Utilities: { randomString: (length = 8) => "abcdefgh".slice(0, length) + (nextID++).toString(36) },
+    Prefs: {
+      get: name => prefs.get(name),
+      set: (name, value) => { prefs.set(name, value); }
+    },
+    Libraries: {
+      userLibraryID: 1,
+      getAll: () => libraries,
+      get: id => libraries.find(library => library.libraryID === id)
+    },
+    DB: {
+      async queryAsync(sql, params) {
+        queries.push(sql);
+        let scope = [...rows.values()].filter(row => inScope(row, sql, params));
+        if (sql.startsWith("SELECT IT.itemID")) {
+          return scope.flatMap(row => (row.tags || []).map(name => ({ id: row.id, name })));
+        }
+        return scope.map(row => ({ id: row.id, key: row.key, added: row.added, modified: row.modified, note: row.note }));
+      }
+    },
+    Notifier: {
+      registerObserver(ref, types, id) {
+        let key = id + "-" + nextObserver++;
+        observers.set(key, { ref, types });
+        return key;
+      },
+      unregisterObserver(key) { observers.delete(key); },
+      trigger(event, type, ids, extra = {}) {
+        for (let { ref, types } of [...observers.values()]) if (types.includes(type)) ref.notify(event, type, ids, extra);
+      },
+      get count() { return observers.size; }
+    },
+    Items: {
+      async getAsync(id) {
+        let row = rows.get(id);
+        if (!row) return false;
+        return { id, libraryID: row.libraryID, isEditable: () => !!Zotero.Libraries.get(row.libraryID)?.editable, getNote: () => row.note };
+      },
+      async trashTx(ids) {
+        for (let id of ids) rows.get(id).deleted = true;
+        Zotero.Notifier.trigger("trash", "item", ids);
+      }
+    },
+    Item: class {
+      constructor(type) { this.type = type; this.libraryID = 1; this.note = ""; }
+      setNote(html) { this.note = html; }
+      async saveTx() {
+        let id = Zotero.addNote(this.note, { libraryID: this.libraryID, notify: false });
+        Zotero.Notifier.trigger("add", "item", [id]);
+        return id;
+      }
+    },
+    Notes: { opened: [], async open(id, location, options) { this.opened.push([id, options]); } },
+    // Test helpers, not part of Zotero.
+    addNote(note, { libraryID = 1, parentID = null, tags = [], modified = null, added = null, type = "note", notify = true } = {}) {
+      let id = nextID++;
+      let time = Date.UTC(2026, 0, 1) + id * 60000;
+      rows.set(id, { id, key: "KEY" + id, libraryID, type, parentID, tags, note, deleted: false,
+        added: stamp(added ?? time), modified: stamp(modified ?? time) });
+      if (notify) Zotero.Notifier.trigger("add", "item", [id]);
+      return id;
+    },
+    editNote(id, changes) {
+      Object.assign(rows.get(id), changes);
+      Zotero.Notifier.trigger("modify", "item", [id]);
+    },
+    eraseNote(id) {
+      rows.delete(id);
+      Zotero.Notifier.trigger("delete", "item", [id]);
+    }
+  };
+  return Zotero;
+}
+
+class FakeNode {
+  constructor(document, tag) {
+    this.ownerDocument = document;
+    this.localName = this.tagName = tag;
+    this.children = [];
+    this.parentNode = null;
+    this.attributes = new Map();
+    this.listeners = [];
+    this.style = {};
+    this.text = "";
+    this.value = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.scrollTop = 0;
+    this.clientHeight = 0;
+    let node = this;
+    this.classList = {
+      list: () => (node.getAttribute("class") || "").split(/\s+/).filter(Boolean),
+      contains: name => this.classList.list().includes(name),
+      add: name => { if (!this.classList.contains(name)) node.setAttribute("class", [...this.classList.list(), name].join(" ")); },
+      remove: name => node.setAttribute("class", this.classList.list().filter(item => item !== name).join(" ")),
+      toggle: (name, force) => {
+        let on = force === undefined ? !this.classList.contains(name) : !!force;
+        if (on) this.classList.add(name); else this.classList.remove(name);
+        return on;
+      }
+    };
+  }
+  get id() { return this.getAttribute("id") || ""; }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  getAttribute(name) { return this.attributes.has(name) ? this.attributes.get(name) : null; }
+  hasAttribute(name) { return this.attributes.has(name); }
+  removeAttribute(name) { this.attributes.delete(name); }
+  toggleAttribute(name, force) {
+    let on = force === undefined ? !this.attributes.has(name) : !!force;
+    if (on) this.attributes.set(name, ""); else this.attributes.delete(name);
+    return on;
+  }
+  append(...nodes) {
+    for (let node of nodes) {
+      if (typeof node === "string") node = Object.assign(new FakeNode(this.ownerDocument, "#text"), { text: node });
+      node.parentNode?.children.splice(node.parentNode.children.indexOf(node), 1);
+      node.parentNode = this;
+      this.children.push(node);
+    }
+  }
+  insertBefore(node, reference) {
+    this.append(node);
+    this.children.pop();
+    let at = reference ? this.children.indexOf(reference) : this.children.length;
+    this.children.splice(at < 0 ? this.children.length : at, 0, node);
+  }
+  remove() {
+    if (!this.parentNode) return;
+    this.parentNode.children.splice(this.parentNode.children.indexOf(this), 1);
+    this.parentNode = null;
+  }
+  replaceChildren(...nodes) {
+    for (let child of [...this.children]) child.remove();
+    this.append(...nodes);
+  }
+  get firstChild() { return this.children[0] || null; }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join(""); }
+  set textContent(value) {
+    this.replaceChildren();
+    this.text = "";
+    if (value) this.append(String(value));
+  }
+  get elements() { return this.children.filter(child => child.localName !== "#text"); }
+  contains(node) {
+    for (; node; node = node.parentNode) if (node === this) return true;
+    return false;
+  }
+  matches(selector) {
+    if (selector.startsWith("#")) return this.id === selector.slice(1);
+    if (selector.startsWith(".")) return this.classList.contains(selector.slice(1));
+    let attribute = /^\[([\w-]+)="([^"]*)"\](?:\[([\w-]+)="([^"]*)"\])?$/.exec(selector);
+    if (attribute) {
+      return this.getAttribute(attribute[1]) === attribute[2] && (!attribute[3] || this.getAttribute(attribute[3]) === attribute[4]);
+    }
+    return this.localName === selector;
+  }
+  closest(selector) {
+    for (let node = this; node; node = node.parentNode) if (node.matches?.(selector)) return node;
+    return null;
+  }
+  querySelectorAll(selector) {
+    let found = [];
+    let walk = node => {
+      for (let child of node.elements) {
+        if (child.matches(selector)) found.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return found;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  addEventListener(type, handler, options) {
+    this.listeners.push({ type, handler, capture: options === true || !!options?.capture });
+  }
+  removeEventListener(type, handler) {
+    this.listeners = this.listeners.filter(item => item.type !== type || item.handler !== handler);
+  }
+  // Capture from the root down, then bubble back up, as far as the plugin relies on it.
+  dispatchEvent(event) {
+    event.target ??= this;
+    event.preventDefault ??= function () { this.defaultPrevented = true; };
+    event.stopPropagation ??= function () { this.stopped = true; };
+    let chain = [];
+    for (let node = this; node; node = node.parentNode) chain.push(node);
+    for (let capture of [true, false]) {
+      for (let node of capture ? [...chain].reverse() : chain) {
+        for (let item of [...node.listeners]) {
+          if (item.type === event.type && item.capture === capture && !event.stopped) item.handler.call(node, event);
+        }
+      }
+    }
+    return !event.defaultPrevented;
+  }
+  focus() {
+    this.ownerDocument.activeElement = this;
+    this.dispatchEvent({ type: "focusin" });
+  }
+  select() { this.selectedAll = true; }
+  doCommand() { this.dispatchEvent({ type: "command" }); }
+  getBoundingClientRect() { return { x: 0, y: 0, left: 0, top: 0, width: 800, height: this.clientHeight }; }
+  setPointerCapture() {}
+  releasePointerCapture() {}
+  openPopup() { this.dispatchEvent({ type: "popupshowing" }); this.opened = true; }
+  openPopupAtScreen() { this.dispatchEvent({ type: "popupshowing" }); this.opened = true; }
+}
+
+// Zotero's <note-editor>, reduced to what the explorer drives.
+class FakeEditor extends FakeNode {
+  constructor(document) {
+    super(document, "note-editor");
+    this.mode = "view";
+    this.item = null;
+    this.focused = 0;
+    this.destroyed = 0;
+  }
+  async focus() {
+    this.focused++;
+    super.focus();
+  }
+  destroy() { this.destroyed++; }
+}
+
+function createWindow(Zotero) {
+  let document = {
+    activeElement: null,
+    createElementNS: (namespace, tag) => new FakeNode(document, tag),
+    createXULElement: tag => (tag === "note-editor" ? new FakeEditor(document) : new FakeNode(document, tag)),
+    getElementById: id => document.documentElement.querySelector("#" + id)
+  };
+  let make = (tag, id, parent) => {
+    let node = new FakeNode(document, tag);
+    node.setAttribute("id", id);
+    parent?.append(node);
+    return node;
+  };
+  document.documentElement = make("window", "main-window");
+  let toolbar = make("hbox", "zotero-tabs-toolbar", document.documentElement);
+  make("toolbarbutton", "zotero-tb-tabs-menu", toolbar);
+  make("keyset", "mainKeyset", document.documentElement);
+  make("menupopup", "menu_ToolsPopup", document.documentElement).append(make("menuitem", "menu_addons"));
+  let deck = make("deck", "tabs-deck", document.documentElement);
+  make("tab-content", "zotero-pane", deck);
+
+  let tabs = {
+    _tabs: [{ id: "zotero-pane", type: "library", title: "My Library", data: {} }],
+    selectedID: "zotero-pane",
+    deck,
+    closed: [],
+    tabHooks: { refocus: {}, focusFirst: {}, restoreState: {}, getTitle: {} },
+    get selectedType() { return this._tabs.find(tab => tab.id === this.selectedID).type; },
+    getState() { return this._tabs.map(tab => ({ type: tab.type, title: tab.title })); },
+    add({ id, type, title, data, select, onClose }) {
+      let container = make("tab-content", id, deck);
+      this._tabs.push({ id, type, title, data, onClose });
+      Zotero.Notifier.trigger("add", "tab", [id]);
+      if (select) this.select(id);
+      return { id, container };
+    },
+    select(id) {
+      if (id === this.selectedID) return;
+      this.selectedID = id;
+      Zotero.Notifier.trigger("select", "tab", [id]);
+      // As Zotero does: the content is given the focus back a moment later.
+      let tab = this._tabs.find(item => item.id === id);
+      setTimeout(() => this.tabHooks.refocus[tab.type.split("-")[0]]?.(tab), 0);
+    },
+    close(id) {
+      let index = this._tabs.findIndex(tab => tab.id === id);
+      if (index < 0) return;
+      if (this.selectedID === id) this.select("zotero-pane");
+      let [tab] = this._tabs.splice(index, 1);
+      tab.onClose?.();
+      this.closed.push(id);
+      document.getElementById(id)?.remove();
+      Zotero.Notifier.trigger("close", "tab", [id]);
+    }
+  };
+  let window = {
+    document, closed: false,
+    Zotero_Tabs: tabs,
+    ZoteroPane: { selected: [], async selectItems(ids) { this.selected = ids; } },
+    setTimeout, clearTimeout,
+    requestAnimationFrame: callback => setTimeout(callback, 0),
+    cancelAnimationFrame: clearTimeout,
+    ResizeObserver: class { observe() {} disconnect() {} }
+  };
+  return window;
+}
+
+// The plugin's scripts, loaded as bootstrap.js loads them.
+function loadPlugin(Zotero, files = ["strings.js", "search.js", "store.js", "explorer.js"]) {
+  let scope = vm.createContext({ Zotero, Services: { prompt: { confirm: () => true } }, console });
+  for (let file of files) vm.runInContext(fs.readFileSync(path.join(ROOT, file), "utf8"), scope, { filename: file });
+  return scope;
+}
+
+const key = (name, init = {}) => ({ type: "keydown", key: name, ...init });
+
+module.exports = { ROOT, sleep, createZotero, createWindow, loadPlugin, key, FakeNode };

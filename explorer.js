@@ -1,0 +1,906 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* One controller per Zotero main window: a "Notes" tab with a search-or-create
+ * field, a live-filtered list of standalone notes and Zotero's own note editor. */
+var NoteExplorer = class NoteExplorer {
+  // Zotero_Tabs splits tab types on "-", so the type must not contain one.
+  static TAB_TYPE = "noteexplorer";
+  static ROW_HEIGHT = { side: 66, stack: 28 };
+  static MIN_LIST = 180;
+
+  constructor(window, rootURI, version) {
+    this.window = window;
+    this.doc = window.document;
+    this.rootURI = rootURI;
+    this.version = version;
+    this.dead = false;
+    this.chrome = [];
+    this.tab = null;
+    let language = String(Zotero.locale || "en").slice(0, 2).toLowerCase();
+    this.strings = NoteExplorerStrings[language] || NoteExplorerStrings.en;
+    let sort = this.getPref("sort"), layout = this.getPref("layout");
+    this.sort = ["modified", "added", "title"].includes(sort) ? sort : "modified";
+    this.layout = layout === "stack" ? "stack" : "side";
+    this.sizes = {
+      side: Math.max(NoteExplorer.MIN_LIST, Number(this.getPref("listWidth")) || 320),
+      stack: Math.max(NoteExplorer.MIN_LIST, Number(this.getPref("listHeight")) || 220)
+    };
+    try { this.collator = new Intl.Collator(Zotero.locale, { numeric: true, sensitivity: "base" }); }
+    catch { this.collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }); }
+  }
+
+  getPref(name) {
+    return Zotero.Prefs.get("noteExplorer." + name);
+  }
+
+  setPref(name, value) {
+    Zotero.Prefs.set("noteExplorer." + name, value);
+  }
+
+  t(key, values = {}) {
+    let text = this.strings[key] ?? NoteExplorerStrings.en[key] ?? key;
+    return text.replace(/\{(\w+)\}/g, (match, name) => (name in values ? String(values[name]) : match));
+  }
+
+  el(tag, attributes = {}, children = []) {
+    let node = this.doc.createElementNS("http://www.w3.org/1999/xhtml", tag);
+    for (let [name, value] of Object.entries(attributes)) {
+      if (name === "text") node.textContent = value;
+      else node.setAttribute(name, value);
+    }
+    node.append(...children);
+    return node;
+  }
+
+  // One of Zotero's own icons. It is loaded by the window, not by the plugin's
+  // stylesheet, which is not allowed to link to chrome:// images.
+  icon(name) {
+    return this.el("img", { class: "znx-img", src: `chrome://zotero/skin/16/universal/${name}.svg`, alt: "", draggable: "false" });
+  }
+
+  xul(tag, attributes = {}) {
+    let node = this.doc.createXULElement(tag);
+    for (let [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+    return node;
+  }
+
+  // ---- Main window integration -------------------------------------------
+
+  init() {
+    let doc = this.doc, tabs = this.window.Zotero_Tabs;
+    let toolbar = doc.getElementById("zotero-tabs-toolbar");
+    if (!tabs || !toolbar) throw new Error("Note Explorer: main window tabs unavailable");
+    let type = NoteExplorer.TAB_TYPE;
+
+    // A release-specific URL: Gecko keeps a stylesheet cached across updates.
+    let style = this.el("link", { rel: "stylesheet", href: this.rootURI + "explorer.css?v=" + encodeURIComponent(this.version) });
+    doc.documentElement.append(style);
+    this.chrome.push(style);
+
+    let letter = String(this.getPref("shortcutKey") || "E").slice(0, 1).toUpperCase();
+    let shortcut = Zotero.isMac ? "⇧⌘" + letter : "Ctrl+Shift+" + letter;
+    let keyset = this.xul("keyset", { id: "znx-keyset" });
+    // A <key> only fires with an oncommand attribute present.
+    let key = this.xul("key", { id: "znx-key-open", modifiers: "accel shift", key: letter, oncommand: "//" });
+    key.addEventListener("command", () => this.open());
+    keyset.append(key);
+    (doc.getElementById("mainKeyset")?.parentNode || doc.documentElement).append(keyset);
+    this.chrome.push(keyset);
+
+    let button = this.xul("toolbarbutton", {
+      id: "znx-open", class: "zotero-tb-button", tabindex: "-1", image: "chrome://zotero/skin/20/universal/note.svg",
+      tooltiptext: `${this.t("open")} (${shortcut})`, "aria-label": this.t("open")
+    });
+    button.addEventListener("command", () => this.open());
+    toolbar.insertBefore(button, toolbar.firstChild);
+    this.chrome.push(button);
+
+    let popup = doc.getElementById("menu_ToolsPopup");
+    if (popup) {
+      let item = this.xul("menuitem", { id: "znx-menu-open", label: this.t("open"), key: "znx-key-open" });
+      item.addEventListener("command", () => this.open());
+      popup.insertBefore(item, popup.firstChild);
+      this.chrome.push(item);
+    }
+
+    this.hooks = {
+      refocus: async () => this.restoreFocus(),
+      focusFirst: async () => this.focusSearch(),
+      // Without these, Zotero would fail on a tab type it does not know.
+      restoreState: async () => ({ itemID: null }),
+      getTitle: async () => this.t("tabTitle")
+    };
+    if (tabs.tabHooks) {
+      for (let [name, hook] of Object.entries(this.hooks)) (tabs.tabHooks[name] ||= {})[type] = hook;
+    }
+
+    // Keep this tab out of Zotero's saved session: restoring a session that
+    // names a tab type whose plugin is disabled or removed fails, and takes
+    // the tabs after it down with it. The plugin reopens its own tab instead.
+    let original = tabs.getState;
+    let filtered = function () {
+      return original.apply(this, arguments).filter(tab => tab.type !== type);
+    };
+    tabs.getState = filtered;
+    this.statePatch = { original, filtered };
+
+    this.tabObserverID = Zotero.Notifier.registerObserver({ notify: () => this.onTabEvent() }, ["tab"], "noteExplorerTabs");
+    // Zotero restores its own tabs; the explorer restores its own.
+    if (this.getPref("tabOpen")) this.open({ select: !!this.getPref("tabActive") });
+  }
+
+  // windowClosing: the main window is going away, so leave it as it is.
+  destroy(windowClosing = false) {
+    if (this.dead) return;
+    let tabs = this.window.Zotero_Tabs;
+    if (this.tab) {
+      if (windowClosing) this.teardownTab();
+      else {
+        // Closed by the plugin being disabled or updated, not by the user:
+        // remember that the tab was open.
+        this.keepOpenPref = true;
+        try { tabs.close(this.tab.id); }
+        catch (error) {
+          Zotero.logError(error);
+          this.teardownTab();
+        }
+      }
+    }
+    this.dead = true;
+    Zotero.Notifier.unregisterObserver(this.tabObserverID);
+    if (windowClosing) return;
+    if (tabs?.tabHooks) {
+      for (let [name, hook] of Object.entries(this.hooks || {})) {
+        if (tabs.tabHooks[name]?.[NoteExplorer.TAB_TYPE] === hook) delete tabs.tabHooks[name][NoteExplorer.TAB_TYPE];
+      }
+    }
+    if (this.statePatch && tabs.getState === this.statePatch.filtered) tabs.getState = this.statePatch.original;
+    for (let node of this.chrome) node.remove();
+    this.chrome = [];
+    this.doc.documentElement.removeAttribute("znx-active");
+  }
+
+  // A tab was added, selected or closed somewhere.
+  onTabEvent() {
+    if (this.dead) return;
+    this.syncActive();
+    if (this.tab) this.setPref("tabActive", this.doc.documentElement.hasAttribute("znx-active"));
+  }
+
+  // The context pane belongs to reader and note tabs; a stylesheet rule keyed
+  // on this attribute keeps it away while the explorer is the selected tab.
+  syncActive() {
+    if (this.dead) return;
+    let active = !!this.tab && this.window.Zotero_Tabs.selectedID === this.tab.id;
+    this.doc.documentElement.toggleAttribute("znx-active", active);
+    if (active) this.scheduleRender();
+  }
+
+  open({ select = true } = {}) {
+    if (this.dead) return;
+    try {
+      if (select && this.tab) this.lastFocus = "search";
+      if (!this.tab) this.createTab(select);
+      else if (select) this.window.Zotero_Tabs.select(this.tab.id);
+      if (select) this.focusSearch(true);
+    }
+    catch (error) {
+      Zotero.logError(error);
+    }
+  }
+
+  // ---- Tab ------------------------------------------------------------------
+
+  createTab(select) {
+    let id = "znx-tab-" + Zotero.Utilities.randomString(8);
+    this.tab = { id, container: null };
+    this.rows = new Map();
+    this.results = [];
+    this.positions = new Map();
+    this.selectedID = null;
+    this.queryText = "";
+    this.query = NoteSearch.parseQuery("");
+    this.stamp = 0;
+    this.editorToken = 0;
+    this.lastFocus = "search";
+    this.keepOpenPref = false;
+    let tab = this.tab;
+    try {
+      let { container } = this.window.Zotero_Tabs.add({
+        id, type: NoteExplorer.TAB_TYPE, title: this.t("tabTitle"), data: { icon: "note" }, select,
+        onClose: () => this.onTabClosed(tab)
+      });
+      tab.container = container;
+      this.build();
+    }
+    catch (error) {
+      this.tab = null;
+      throw error;
+    }
+    this.setPref("tabOpen", true);
+    let libraryID = Number(this.getPref("libraryID"));
+    if (!this.libraries().some(library => library.libraryID === libraryID)) libraryID = Zotero.Libraries.userLibraryID;
+    this.setLibrary(libraryID);
+    this.syncActive();
+  }
+
+  onTabClosed(tab) {
+    if (this.tab !== tab) return;
+    this.teardownTab();
+    if (!this.keepOpenPref) this.setPref("tabOpen", false);
+  }
+
+  teardownTab() {
+    if (!this.tab) return;
+    this.window.clearTimeout(this.editorTimer);
+    this.window.cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    // Zotero removes the tab's content after this returns. The editor can only
+    // hand over unsaved text, and shut down cleanly, while its frame is alive.
+    try { this.editor?.destroy(); }
+    catch (error) { Zotero.logError(error); }
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.store?.destroy();
+    this.store = null;
+    this.rows.clear();
+    this.tab = null;
+    this.syncActive();
+  }
+
+  libraries() {
+    return Zotero.Libraries.getAll().filter(library => library.libraryType !== "feed");
+  }
+
+  canEdit() {
+    return !!Zotero.Libraries.get(this.libraryID)?.editable;
+  }
+
+  setLibrary(libraryID) {
+    this.store?.destroy();
+    this.libraryID = libraryID;
+    this.setPref("libraryID", libraryID);
+    this.results = [];
+    this.positions = new Map();
+    this.selectedID = null;
+    this.window.clearTimeout(this.editorTimer);
+    this.showSelected();
+    let store = this.store = new NoteStore(libraryID, change => {
+      if (this.store === store) this.onStoreChange(change);
+    });
+    store.load().catch(error => Zotero.logError(error));
+    this.paint();
+  }
+
+  build() {
+    let root = this.root = this.el("div", { id: "znx-root", "data-layout": this.layout, "data-note": "none" });
+    this.input = this.el("input", {
+      class: "znx-query", type: "text", placeholder: this.t("placeholder"), "aria-label": this.t("placeholder"),
+      spellcheck: "false", autocomplete: "off"
+    });
+    this.hint = this.el("span", { class: "znx-hint", text: this.t("createHint") });
+    this.count = this.el("span", { class: "znx-count", role: "status" });
+    this.clearButton = this.el("button", {
+      class: "znx-icon znx-clear", type: "button", tabindex: "-1", title: this.t("clear"), "aria-label": this.t("clear")
+    }, [this.icon("x-8")]);
+    this.optionsButton = this.el("button", {
+      class: "znx-icon znx-options", type: "button", title: this.t("options"), "aria-label": this.t("options"),
+      "aria-haspopup": "menu"
+    }, [this.icon("options")]);
+    let bar = this.el("div", { class: "znx-bar" }, [
+      this.el("div", { class: "znx-search" }, [this.icon("magnifier"), this.input, this.hint, this.count, this.clearButton]),
+      this.optionsButton
+    ]);
+
+    this.spacer = this.el("div", { class: "znx-spacer" });
+    this.list = this.el("div", { class: "znx-list", tabindex: "0", role: "listbox", "aria-label": this.t("listLabel") }, [this.spacer]);
+    this.listPane = this.el("div", { class: "znx-list-pane" }, [this.list]);
+    this.splitter = this.el("div", { class: "znx-splitter", role: "separator" });
+    this.editor = this.xul("note-editor", { class: "znx-editor", flex: "1" });
+    this.emptyTitle = this.el("div", { class: "znx-empty-title" });
+    this.emptyText = this.el("div", { class: "znx-empty-text" });
+    this.editorPane = this.el("div", { class: "znx-editor-pane" }, [
+      this.editor, this.el("div", { class: "znx-empty" }, [this.emptyTitle, this.emptyText])
+    ]);
+    root.append(bar, this.el("div", { class: "znx-body" }, [this.listPane, this.splitter, this.editorPane]));
+
+    this.optionsMenu = this.xul("menupopup", { id: "znx-options-menu" });
+    this.optionsMenu.addEventListener("popupshowing", event => {
+      if (event.target === this.optionsMenu) this.fillOptionsMenu();
+    });
+    this.optionsMenu.addEventListener("command", event => this.onOptionsCommand(event.target));
+    this.rowMenu = this.xul("menupopup", { id: "znx-row-menu" });
+    for (let [action, label] of [["show", "showInLibrary"], ["window", "openInWindow"], [null], ["trash", "trash"]]) {
+      this.rowMenu.append(action
+        ? this.xul("menuitem", { label: this.t(label), "data-action": action })
+        : this.xul("menuseparator"));
+    }
+    this.rowMenu.addEventListener("popupshowing", () => {
+      this.rowMenu.querySelector('[data-action="trash"]').disabled = !this.canEdit();
+    });
+    this.rowMenu.addEventListener("command", event => this.onRowCommand(event.target.getAttribute("data-action")));
+    let popups = this.xul("popupset");
+    popups.append(this.optionsMenu, this.rowMenu);
+    this.tab.container.append(root, popups);
+    this.applySize();
+
+    this.input.addEventListener("input", () => this.setQuery(this.input.value));
+    this.input.addEventListener("keydown", event => this.onQueryKey(event));
+    this.clearButton.addEventListener("click", () => {
+      this.clearQuery();
+      this.focusSearch();
+    });
+    this.optionsButton.addEventListener("click", () => this.optionsMenu.openPopup(this.optionsButton, "after_end", 0, 0, false, false));
+    this.list.addEventListener("scroll", () => this.scheduleRender(), { passive: true });
+    this.list.addEventListener("mousedown", event => this.onListMouseDown(event));
+    this.list.addEventListener("dblclick", event => {
+      if (this.rowAt(event.target)) this.focusEditor();
+    });
+    this.list.addEventListener("keydown", event => this.onListKey(event));
+    this.list.addEventListener("contextmenu", event => this.onListContext(event));
+    this.splitter.addEventListener("pointerdown", event => this.onSplitterDown(event));
+    root.addEventListener("keydown", event => this.onRootKeyCapture(event), true);
+    root.addEventListener("keydown", event => this.onRootKey(event));
+    root.addEventListener("focusin", () => {
+      this.lastFocus = this.editorFocused() ? "editor" : "search";
+      root.setAttribute("data-focus", this.lastFocus);
+    });
+    this.resizeObserver = new this.window.ResizeObserver(() => this.scheduleRender());
+    this.resizeObserver.observe(this.list);
+  }
+
+  // ---- Data -------------------------------------------------------------------
+
+  search(pinID) {
+    let { items, best } = NoteSearch.search(this.store?.loaded ? this.store.notes.values() : [], this.query, {
+      sort: this.sort, pinID, collator: this.collator
+    });
+    this.results = items;
+    this.positions = new Map(items.map((entry, index) => [entry.id, index]));
+    return best;
+  }
+
+  setQuery(text) {
+    if (text === this.queryText) return;
+    this.queryText = text;
+    this.query = NoteSearch.parseQuery(text);
+    this.stamp++;
+    // As in Notational Velocity: typing selects the note whose title starts
+    // with the text, and no note at all when there is none (Enter creates it).
+    let best = this.search(null);
+    this.list.scrollTop = 0;
+    this.select(best, { reveal: false });
+  }
+
+  clearQuery() {
+    this.input.value = "";
+    this.setQuery("");
+  }
+
+  onStoreChange(change) {
+    if (!this.tab) return;
+    let before = this.positions.get(this.selectedID);
+    let wasVisible = before !== undefined && this.isVisible(before);
+    let best = this.search(this.selectedID);
+    if (change.reset && this.selectedID == null && best != null) {
+      // Text typed while the notes were still loading.
+      this.select(best, { reveal: false });
+      return;
+    }
+    if (this.selectedID != null && !this.store.notes.has(this.selectedID)) {
+      // The selected note was trashed or deleted: move to its neighbour.
+      let next = this.results[Math.min(before ?? 0, this.results.length - 1)];
+      this.select(next ? next.id : null, { now: true });
+      return;
+    }
+    this.paint(wasVisible ? this.selectedID : null);
+  }
+
+  setSort(sort) {
+    this.sort = sort;
+    this.setPref("sort", sort);
+    this.stamp++;
+    this.search(this.selectedID);
+    this.paint(this.selectedID);
+  }
+
+  setLayout(layout) {
+    this.layout = layout;
+    this.setPref("layout", layout);
+    this.root.setAttribute("data-layout", layout);
+    this.stamp++;
+    this.applySize();
+    this.paint(this.selectedID);
+  }
+
+  applySize() {
+    this.listPane.style.flexBasis = this.sizes[this.layout] + "px";
+  }
+
+  // ---- List -------------------------------------------------------------------
+
+  get rowHeight() {
+    return NoteExplorer.ROW_HEIGHT[this.layout];
+  }
+
+  isVisible(index) {
+    let top = index * this.rowHeight;
+    return top + this.rowHeight > this.list.scrollTop && top < this.list.scrollTop + this.list.clientHeight;
+  }
+
+  reveal(id) {
+    let index = this.positions.get(id);
+    if (index === undefined) return;
+    let top = index * this.rowHeight, view = this.list.clientHeight;
+    if (top < this.list.scrollTop) this.list.scrollTop = top;
+    else if (top + this.rowHeight > this.list.scrollTop + view) this.list.scrollTop = top + this.rowHeight - view;
+  }
+
+  // Lay the list out again, optionally scrolling one note into view.
+  paint(revealID = null) {
+    if (!this.tab) return;
+    this.spacer.style.height = this.results.length * this.rowHeight + "px";
+    if (revealID != null) this.reveal(revealID);
+    this.render();
+    this.updateChrome();
+  }
+
+  scheduleRender() {
+    if (this.frame || !this.tab) return;
+    this.frame = this.window.requestAnimationFrame(() => {
+      this.frame = 0;
+      this.render();
+    });
+  }
+
+  // Only the rows in view exist; the spacer gives the scrollbar its range.
+  render() {
+    if (!this.tab) return;
+    let rowHeight = this.rowHeight, count = this.results.length;
+    this.spacer.style.height = count * rowHeight + "px";
+    let top = this.list.scrollTop, height = this.list.clientHeight || 600;
+    let first = Math.max(0, Math.floor(top / rowHeight) - 3);
+    let last = Math.min(count - 1, Math.ceil((top + height) / rowHeight) + 3);
+    let wanted = new Set();
+    for (let index = first; index <= last; index++) {
+      let entry = this.results[index];
+      wanted.add(entry.id);
+      let row = this.rows.get(entry.id);
+      if (!row) {
+        row = this.createRow(entry.id);
+        this.rows.set(entry.id, row);
+        this.spacer.append(row);
+      }
+      if (row._entry !== entry || row._stamp !== this.stamp) this.fillRow(row, entry);
+      if (row._index !== index) {
+        row._index = index;
+        row.setAttribute("aria-posinset", index + 1);
+      }
+      // The offset also changes with the layout, which changes the row height.
+      let offset = index * rowHeight;
+      if (row._offset !== offset) {
+        row._offset = offset;
+        row.style.transform = `translateY(${offset}px)`;
+      }
+      let selected = entry.id === this.selectedID;
+      if (row._selected !== selected) {
+        row._selected = selected;
+        row.classList.toggle("znx-selected", selected);
+        row.setAttribute("aria-selected", selected);
+      }
+      if (row._count !== count) {
+        row._count = count;
+        row.setAttribute("aria-setsize", count);
+      }
+    }
+    for (let [id, row] of this.rows) {
+      if (wanted.has(id)) continue;
+      row.remove();
+      this.rows.delete(id);
+    }
+  }
+
+  createRow(id) {
+    let row = this.el("div", { class: "znx-row", role: "option", "data-id": id });
+    row._title = this.el("span", { class: "znx-title" });
+    row._date = this.el("span", { class: "znx-date" });
+    row._excerpt = this.el("span", { class: "znx-excerpt" });
+    row.append(row._title, row._date, row._excerpt);
+    return row;
+  }
+
+  fillRow(row, entry) {
+    let title = NoteSearch.title(entry, this.query);
+    row._title.classList.toggle("znx-untitled", !title.text);
+    this.mark(row._title, title.text || this.t("untitled"), title.text ? title.ranges : []);
+    let excerpt = NoteSearch.excerpt(entry, this.query, 200);
+    this.mark(row._excerpt, excerpt.text, excerpt.ranges);
+    row._date.textContent = this.formatDate(this.sort === "added" ? entry.added : entry.modified);
+    row._entry = entry;
+    row._stamp = this.stamp;
+  }
+
+  // Text with the matched ranges wrapped in <mark>; never parsed as markup.
+  mark(node, text, ranges) {
+    node.textContent = "";
+    let at = 0;
+    for (let [start, end] of ranges) {
+      if (start > at) node.append(text.slice(at, start));
+      node.append(this.el("mark", { text: text.slice(start, end) }));
+      at = end;
+    }
+    if (at < text.length) node.append(text.slice(at));
+  }
+
+  formatDate(time) {
+    if (!time) return "";
+    if (!this.dateFormats) {
+      let make = options => {
+        try { return new Intl.DateTimeFormat(Zotero.locale, options); }
+        catch { return new Intl.DateTimeFormat(undefined, options); }
+      };
+      this.dateFormats = {
+        time: make({ hour: "2-digit", minute: "2-digit" }),
+        day: make({ day: "numeric", month: "short" }),
+        full: make({ day: "2-digit", month: "2-digit", year: "numeric" })
+      };
+    }
+    let date = new Date(time), now = new Date();
+    if (date.toDateString() === now.toDateString()) return this.dateFormats.time.format(date);
+    if (date.getFullYear() === now.getFullYear()) return this.dateFormats.day.format(date);
+    return this.dateFormats.full.format(date);
+  }
+
+  updateChrome() {
+    let loaded = !!this.store?.loaded;
+    let total = loaded ? this.store.notes.size : 0, shown = this.results.length;
+    let number = value => value.toLocaleString(Zotero.locale || undefined);
+    this.count.textContent = !loaded
+      ? this.t("loading")
+      : this.query.terms.length
+        ? this.t("countFiltered", { m: number(shown), n: number(total) })
+        : total === 1 ? this.t("countOne") : this.t("count", { n: number(total) });
+    this.clearButton.hidden = !this.queryText;
+    let title = this.queryText.trim();
+    let creatable = loaded && !!title && this.selectedID == null && this.canEdit();
+    this.hint.hidden = !creatable;
+    if (this.selectedID != null) return;
+    if (!title) {
+      this.emptyTitle.textContent = this.t("idleTitle");
+      this.emptyText.textContent = this.t("idleText");
+    }
+    else if (creatable) {
+      this.emptyTitle.textContent = this.t("createTitle", { q: title.length > 80 ? title.slice(0, 80) + "…" : title });
+      this.emptyText.textContent = this.t("createText")
+        + (shown ? "\n" + (shown === 1 ? this.t("browseOne") : this.t("browseText", { n: number(shown) })) : "");
+    }
+    else {
+      this.emptyTitle.textContent = shown ? this.t("idleTitle") : this.t("noneTitle");
+      this.emptyText.textContent = loaded && !this.canEdit() ? this.t("readOnlyText") : "";
+    }
+  }
+
+  // ---- Selection and editor ------------------------------------------------
+
+  // now: show the note at once. Otherwise the editor follows after a short
+  // pause, so typing and holding an arrow key do not reload it at every step.
+  select(id, { reveal = true, now = false } = {}) {
+    if (id !== this.selectedID) {
+      this.selectedID = id;
+      this.window.clearTimeout(this.editorTimer);
+      if (now || id == null) this.showSelected();
+      else this.editorTimer = this.window.setTimeout(() => this.showSelected(), 90);
+    }
+    this.paint(reveal ? id : null);
+  }
+
+  move(delta) {
+    let count = this.results.length;
+    if (!count) return;
+    let index = this.positions.get(this.selectedID);
+    if (index === undefined) {
+      // Nothing selected yet: count from above the first note.
+      if (delta < 0) return;
+      index = Math.min(count - 1, delta - 1);
+    }
+    else index = Math.max(0, Math.min(count - 1, index + delta));
+    this.select(this.results[index].id);
+  }
+
+  get page() {
+    return Math.max(1, Math.floor(this.list.clientHeight / this.rowHeight) - 1);
+  }
+
+  async showSelected() {
+    let token = ++this.editorToken, id = this.selectedID;
+    if (id == null) {
+      // The editor keeps its last note behind the placeholder, hidden.
+      this.root?.setAttribute("data-note", "none");
+      return;
+    }
+    try {
+      let item = await Zotero.Items.getAsync(id);
+      if (this.dead || !this.tab || token !== this.editorToken || !item) return;
+      this.editor.mode = item.isEditable() ? "edit" : "view";
+      this.editor.viewMode = "library";
+      this.editor.item = item;
+      this.root.setAttribute("data-note", "shown");
+    }
+    catch (error) {
+      Zotero.logError(error);
+    }
+  }
+
+  // Keys typed in the editor reach this window with a target inside the
+  // editor's frame, so the focused element is what tells where they came from.
+  editorFocused() {
+    return this.editor.contains(this.doc.activeElement);
+  }
+
+  focusSearch(selectAll = false) {
+    if (!this.tab) return;
+    this.lastFocus = "search";
+    this.input.focus();
+    if (selectAll) this.input.select();
+  }
+
+  restoreFocus() {
+    if (!this.tab) return;
+    if (this.lastFocus === "editor" && this.selectedID != null) this.focusEditor();
+    else this.focusSearch();
+  }
+
+  async focusEditor({ end = false } = {}) {
+    if (this.selectedID == null || !this.tab) return;
+    this.window.clearTimeout(this.editorTimer);
+    await this.showSelected();
+    if (this.dead || !this.tab || this.root.getAttribute("data-note") !== "shown") return;
+    this.lastFocus = "editor";
+    try {
+      await this.editor.focus();
+      if (end) await this.caretToEnd();
+    }
+    catch (error) {
+      Zotero.logError(error);
+    }
+  }
+
+  // Put the caret after the last block, ready to write under a new title.
+  // The editor takes focus asynchronously and then restores its own caret
+  // (the start of the note), so this waits until it has done so.
+  async caretToEnd() {
+    let frame = this.editor.querySelector("#editor-view");
+    if (!frame) return;
+    let pause = ms => new Promise(resolve => this.window.setTimeout(resolve, ms));
+    await pause(60);
+    for (let attempt = 0; attempt < 40 && this.tab; attempt++) {
+      let content = frame?.contentDocument?.querySelector(".ProseMirror");
+      if (content && frame.contentDocument.activeElement === content) {
+        let selection = frame.contentWindow.getSelection();
+        selection.selectAllChildren(content);
+        selection.collapseToEnd();
+        return;
+      }
+      await pause(25);
+    }
+  }
+
+  // Enter in the search field or the list: edit the selected note, or create
+  // one titled with the search text when no note is selected.
+  activate() {
+    if (this.selectedID != null) return this.focusEditor();
+    let title = this.queryText.trim();
+    if (title && this.store?.loaded && this.canEdit()) return this.createNote(title);
+    return undefined;
+  }
+
+  async createNote(title) {
+    if (this.creating) return;
+    this.creating = true;
+    try {
+      let escaped = title.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      let item = new Zotero.Item("note");
+      item.libraryID = this.libraryID;
+      item.setNote(`<h1>${escaped}</h1>\n<p></p>`);
+      let id = await item.saveTx();
+      await this.store?.refresh([id]);
+      if (this.dead || !this.tab || !this.store?.notes.has(id)) return;
+      this.select(id, { now: true });
+      await this.focusEditor({ end: true });
+    }
+    catch (error) {
+      Zotero.logError(error);
+    }
+    finally {
+      this.creating = false;
+    }
+  }
+
+  async trashSelected() {
+    let id = this.selectedID;
+    if (id == null || !this.canEdit()) return;
+    let title = this.store.notes.get(id)?.title || this.t("untitled");
+    if (title.length > 80) title = title.slice(0, 80) + "…";
+    if (!this.confirm(this.t("trashTitle"), this.t("trashText", { title }))) return;
+    try { await Zotero.Items.trashTx([id]); }
+    catch (error) { Zotero.logError(error); }
+  }
+
+  confirm(title, text) {
+    return Services.prompt.confirm(this.window, title, text);
+  }
+
+  // ---- Events -----------------------------------------------------------------
+
+  onQueryKey(event) {
+    if (event.isComposing) return;
+    let handled = true;
+    switch (event.key) {
+      case "ArrowDown": this.move(1); break;
+      case "ArrowUp": this.move(-1); break;
+      case "PageDown": this.move(this.page); break;
+      case "PageUp": this.move(-this.page); break;
+      case "Enter": this.activate(); break;
+      case "Escape":
+        if (this.queryText) this.clearQuery();
+        break;
+      case "Tab":
+        if (event.shiftKey || this.selectedID == null) handled = false;
+        else this.focusEditor();
+        break;
+      default: handled = false;
+    }
+    if (handled) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }
+
+  onListKey(event) {
+    let accel = Zotero.isMac ? event.metaKey : event.ctrlKey;
+    let handled = true;
+    switch (event.key) {
+      case "ArrowDown": this.move(1); break;
+      case "ArrowUp": this.move(-1); break;
+      case "PageDown": this.move(this.page); break;
+      case "PageUp": this.move(-this.page); break;
+      case "Home": this.move(-this.results.length); break;
+      case "End": this.move(this.results.length); break;
+      case "Enter": this.activate(); break;
+      case "Delete":
+      case "Backspace": this.trashSelected(); break;
+      case "Escape": this.focusSearch(true); break;
+      default:
+        handled = false;
+        // Typing over the list continues in the search field.
+        if (event.key.length === 1 && !accel && !event.ctrlKey && !event.altKey) this.focusSearch();
+    }
+    if (handled) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }
+
+  onRootKeyCapture(event) {
+    let accel = Zotero.isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+    if (!accel || event.shiftKey || event.altKey) return;
+    let key = event.key.toLowerCase();
+    // Cmd/Ctrl-L goes to the search field from anywhere, as in Notational
+    // Velocity; Cmd/Ctrl-F does too, except in the editor, which has its own find.
+    if (key === "l" || (key === "f" && !this.editorFocused())) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.focusSearch(true);
+    }
+  }
+
+  // Escape in a note's text returns to the search field. Zotero's editor
+  // answers the key itself by moving focus to its toolbar, so the event arrives
+  // already handled; Escape in one of the editor's popups is left to the popup.
+  onRootKey(event) {
+    if (event.key !== "Escape" || !this.editorFocused()) return;
+    if (event.defaultPrevented && !event.target?.classList?.contains("ProseMirror")) return;
+    event.preventDefault();
+    this.focusSearch(true);
+  }
+
+  rowAt(target) {
+    let row = target?.closest?.(".znx-row");
+    return row ? Number(row.getAttribute("data-id")) : null;
+  }
+
+  onListMouseDown(event) {
+    let id = this.rowAt(event.target);
+    if (id == null || event.button !== 0) return;
+    this.select(id, { now: true });
+  }
+
+  onListContext(event) {
+    let id = this.rowAt(event.target);
+    if (id == null) return;
+    event.preventDefault();
+    this.select(id, { now: true });
+    this.rowMenu.openPopupAtScreen(event.screenX, event.screenY, true);
+  }
+
+  async onRowCommand(action) {
+    let id = this.selectedID;
+    if (id == null) return;
+    try {
+      if (action === "show") {
+        this.window.Zotero_Tabs.select("zotero-pane");
+        await this.window.ZoteroPane.selectItems([id]);
+      }
+      else if (action === "window") await Zotero.Notes.open(id, null, { openInWindow: true });
+      else if (action === "trash") await this.trashSelected();
+    }
+    catch (error) {
+      Zotero.logError(error);
+    }
+  }
+
+  fillOptionsMenu() {
+    let menu = this.optionsMenu;
+    menu.replaceChildren();
+    let radio = (group, value, label, checked) => {
+      let item = this.xul("menuitem", { type: "radio", name: "znx-" + group, label, "data-group": group, "data-value": value });
+      if (checked) item.setAttribute("checked", "true");
+      menu.append(item);
+    };
+    for (let [value, label] of [["modified", "sortModified"], ["added", "sortAdded"], ["title", "sortTitle"]]) {
+      radio("sort", value, this.t(label), this.sort === value);
+    }
+    menu.append(this.xul("menuseparator"));
+    for (let [value, label] of [["side", "layoutSide"], ["stack", "layoutStack"]]) {
+      radio("layout", value, this.t(label), this.layout === value);
+    }
+    let libraries = this.libraries();
+    if (libraries.length > 1) {
+      menu.append(this.xul("menuseparator"));
+      for (let library of libraries) radio("library", library.libraryID, library.name, library.libraryID === this.libraryID);
+    }
+  }
+
+  onOptionsCommand(item) {
+    let group = item.getAttribute("data-group"), value = item.getAttribute("data-value");
+    if (group === "sort" && value !== this.sort) this.setSort(value);
+    else if (group === "layout" && value !== this.layout) this.setLayout(value);
+    else if (group === "library" && Number(value) !== this.libraryID) {
+      this.clearQuery();
+      this.setLibrary(Number(value));
+    }
+  }
+
+  onSplitterDown(event) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    let layout = this.layout, side = layout === "side";
+    let direction = side && Zotero.rtl ? -1 : 1;
+    let start = side ? event.clientX : event.clientY;
+    let pane = this.listPane.getBoundingClientRect(), body = this.listPane.parentNode.getBoundingClientRect();
+    let initial = side ? pane.width : pane.height;
+    let limit = Math.max(NoteExplorer.MIN_LIST, (side ? body.width : body.height) - 240);
+    let splitter = this.splitter, pointer = event.pointerId;
+    let move = moved => {
+      let delta = ((side ? moved.clientX : moved.clientY) - start) * direction;
+      this.sizes[layout] = Math.round(Math.max(NoteExplorer.MIN_LIST, Math.min(limit, initial + delta)));
+      this.applySize();
+      this.scheduleRender();
+    };
+    let stop = () => {
+      splitter.removeEventListener("pointermove", move);
+      splitter.removeEventListener("pointerup", stop);
+      splitter.removeEventListener("pointercancel", stop);
+      try { splitter.releasePointerCapture(pointer); }
+      catch {}
+      this.root.classList.remove("znx-dragging");
+      this.setPref(side ? "listWidth" : "listHeight", this.sizes[layout]);
+    };
+    // The editor is a frame: without capture it would swallow the drag.
+    this.root.classList.add("znx-dragging");
+    try { splitter.setPointerCapture(pointer); }
+    catch {}
+    splitter.addEventListener("pointermove", move);
+    splitter.addEventListener("pointerup", stop);
+    splitter.addEventListener("pointercancel", stop);
+  }
+};
