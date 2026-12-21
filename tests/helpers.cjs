@@ -29,8 +29,9 @@ function createZotero({ libraries = [{ libraryID: 1, libraryType: "user", name: 
     ItemTypes: { getID: name => (name === "note" ? 28 : 1) },
     Utilities: { randomString: (length = 8) => "abcdefgh".slice(0, length) + (nextID++).toString(36) },
     Prefs: {
+      writes: [],
       get: name => prefs.get(name),
-      set: (name, value) => { prefs.set(name, value); }
+      set(name, value) { this.writes.push(name); prefs.set(name, value); }
     },
     Libraries: {
       userLibraryID: 1,
@@ -109,7 +110,10 @@ class FakeNode {
     this.parentNode = null;
     this.attributes = new Map();
     this.listeners = [];
-    this.style = {};
+    this.style = {
+      setProperty(name, value) { this[name] = String(value); },
+      getPropertyValue(name) { return this[name] ?? ""; }
+    };
     this.text = "";
     this.value = "";
     this.hidden = false;
@@ -227,7 +231,11 @@ class FakeNode {
   }
   select() { this.selectedAll = true; }
   doCommand() { this.dispatchEvent({ type: "command" }); }
-  getBoundingClientRect() { return { x: 0, y: 0, left: 0, top: 0, width: 800, height: this.clientHeight }; }
+  // Tests place an element by giving it a rect; the default is a pane at the origin.
+  getBoundingClientRect() {
+    let { left = 0, top = 0, width = 800, height = this.clientHeight } = this.rect || {};
+    return { x: left, y: top, left, top, width, height, right: left + width, bottom: top + height };
+  }
   setPointerCapture() {}
   releasePointerCapture() {}
   openPopup() { this.dispatchEvent({ type: "popupshowing" }); this.opened = true; }
@@ -242,6 +250,21 @@ class FakeEditor extends FakeNode {
     this.item = null;
     this.focused = 0;
     this.destroyed = 0;
+    // The frame that holds the note's text, with what the explorer reaches into.
+    let frame = this.frame = new FakeNode(document, "iframe");
+    frame.setAttribute("id", "editor-view");
+    frame.browsingContext = { textZoom: 1 };
+    let content = { nodeName: "DIV" };
+    frame.caret = [];
+    frame.contentDocument = { activeElement: content, querySelector: selector => (selector === ".ProseMirror" ? content : null) };
+    frame.contentWindow = {
+      innerWidth: 480, innerHeight: 400,
+      getSelection: () => ({
+        selectAllChildren: node => frame.caret.push(node === content ? "all" : "?"),
+        collapseToEnd: () => frame.caret.push("end")
+      })
+    };
+    this.append(frame);
   }
   async focus() {
     this.focused++;

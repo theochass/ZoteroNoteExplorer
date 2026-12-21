@@ -20,6 +20,10 @@
   --znx-accent: var(--color-accent, #4072e5);
   --znx-accent-text: var(--color-accent-text, #fff);
   --znx-divider: var(--color-panedivider, #dadada);
+  /* Text size of the list and the search field, and the row height that goes
+     with it; both are set from the script. */
+  --znx-zoom: 1;
+  --znx-row: 66px;
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
@@ -47,7 +51,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 30px;
+  height: calc(30px * var(--znx-zoom));
   box-sizing: border-box;
   padding: 0 6px 0 9px;
   border: 1px solid var(--fill-quarternary, rgba(0, 0, 0, .1));
@@ -80,7 +84,7 @@
   background: none;
   color: inherit;
   font: inherit;
-  font-size: 14px;
+  font-size: calc(14px * var(--znx-zoom));
 }
 
 .znx-query::placeholder {
@@ -94,7 +98,7 @@
   border-radius: 4px;
   background: var(--znx-accent);
   color: var(--znx-accent-text);
-  font-size: 11px;
+  font-size: calc(11px * var(--znx-zoom));
   font-weight: 600;
   white-space: nowrap;
 }
@@ -102,7 +106,7 @@
 .znx-count {
   flex: none;
   color: var(--fill-secondary, #777);
-  font-size: 11px;
+  font-size: calc(11px * var(--znx-zoom));
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -186,18 +190,21 @@
   top: 0;
   left: 0;
   right: 0;
+  height: var(--znx-row);
   box-sizing: border-box;
+  overflow: hidden;
   display: grid;
   column-gap: 10px;
   cursor: default;
   user-select: none;
   border-bottom: 1px solid var(--fill-quinary, rgba(0, 0, 0, .05));
+  font-size: calc(13px * var(--znx-zoom));
 }
 
 .znx-title {
   overflow: hidden;
   font-weight: 600;
-  line-height: 18px;
+  line-height: calc(18px * var(--znx-zoom));
   white-space: nowrap;
   text-overflow: ellipsis;
 }
@@ -210,16 +217,16 @@
 
 .znx-date {
   color: var(--fill-secondary, #777);
-  font-size: 11px;
+  font-size: calc(11px * var(--znx-zoom));
   font-variant-numeric: tabular-nums;
-  line-height: 18px;
+  line-height: calc(18px * var(--znx-zoom));
   white-space: nowrap;
 }
 
 .znx-excerpt {
   overflow: hidden;
   color: var(--fill-secondary, #777);
-  font-size: 12px;
+  font-size: calc(12px * var(--znx-zoom));
 }
 
 .znx-row mark {
@@ -228,33 +235,52 @@
   color: inherit;
 }
 
-/* Side by side: title and date, then two lines of text. */
-#znx-root[data-layout="side"] .znx-row {
-  height: 66px;
-  padding: 8px 12px 0;
+/* Side by side, with previews: title and date, then two lines of text. */
+#znx-root[data-layout="side"][data-previews="true"] .znx-row {
+  padding: calc(8px * var(--znx-zoom)) 12px 0;
   grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-rows: 18px 32px;
+  grid-template-rows: calc(18px * var(--znx-zoom)) calc(32px * var(--znx-zoom));
 }
 
-#znx-root[data-layout="side"] .znx-excerpt {
+#znx-root[data-layout="side"][data-previews="true"] .znx-excerpt {
   grid-column: 1 / -1;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  line-height: 16px;
+  line-height: calc(16px * var(--znx-zoom));
 }
 
-/* Stacked: one line per note, as in Notational Velocity. */
-#znx-root[data-layout="stack"] .znx-row {
-  height: 28px;
+/* Stacked, with previews: one line per note, as in Notational Velocity. */
+#znx-root[data-layout="stack"][data-previews="true"] .znx-row {
   padding: 0 12px;
   grid-template-columns: minmax(140px, 34%) minmax(0, 1fr) auto;
   align-items: center;
 }
 
-#znx-root[data-layout="stack"] .znx-title { grid-area: 1 / 1; }
-#znx-root[data-layout="stack"] .znx-excerpt { grid-area: 1 / 2; line-height: 18px; white-space: nowrap; text-overflow: ellipsis; }
-#znx-root[data-layout="stack"] .znx-date { grid-area: 1 / 3; }
+#znx-root[data-layout="stack"][data-previews="true"] .znx-title { grid-area: 1 / 1; }
+#znx-root[data-layout="stack"][data-previews="true"] .znx-date { grid-area: 1 / 3; }
+#znx-root[data-layout="stack"][data-previews="true"] .znx-excerpt {
+  grid-area: 1 / 2;
+  line-height: calc(18px * var(--znx-zoom));
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Without previews: a plain column of titles, in either layout. */
+#znx-root[data-previews="false"] .znx-row {
+  padding: 0 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}
+
+#znx-root[data-previews="false"] .znx-excerpt {
+  display: none;
+}
+
+/* Nothing to set the titles apart from: they need less weight. */
+#znx-root[data-previews="false"] .znx-title:not(.znx-untitled) {
+  font-weight: 500;
+}
 
 /* The selection is accent-coloured while the keyboard drives the list, and
    quiet while the note itself is being written. */

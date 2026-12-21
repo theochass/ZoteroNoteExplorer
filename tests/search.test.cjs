@@ -208,3 +208,107 @@ test("searching thousands of notes stays fast", () => {
   let elapsed = Number(process.hrtime.bigint() - started) / 1e6;
   assert.ok(elapsed < 1500, `six searches over 5,000 notes took ${elapsed.toFixed(0)} ms`);
 });
+
+test("a list kept in order gives the same results as sorting at every search", () => {
+  let seed = 3;
+  let random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  let pick = list => list[Math.floor(random() * list.length)];
+  let words = ["carnet", "Écrire", "œuvre", "liste", "Zotero", "index", "marée", "été", "Note 2", "note 10"];
+  let make = id => note(id, `<h1>${pick(words)} ${pick(words)}</h1><p>${pick(words)}</p>`, {
+    modified: Math.floor(random() * 50), added: Math.floor(random() * 50)
+  });
+  let ids = entries => plain(Array.from(entries, entry => entry.id));
+  let collator = new Intl.Collator("fr", { numeric: true, sensitivity: "base" });
+  for (let sort of ["modified", "added", "title"]) {
+    let compare = S.comparator(sort, collator);
+    let notes = new Map(Array.from({ length: 80 }, (_, index) => [index + 1, make(index + 1)]));
+    let ordered = Array.from(notes.values()).sort(compare);
+    let nextID = 81;
+    for (let step = 0; step < 40; step++) {
+      let changed = [], gone = [];
+      for (let count = Math.floor(random() * 4); count > 0; count--) {
+        let id = pick([...notes.keys()]);
+        if (random() < 0.3 && notes.size > 10) { notes.delete(id); gone.push(id); }
+        else { notes.set(id, make(id)); changed.push(id); }
+      }
+      if (random() < 0.5) { notes.set(nextID, make(nextID)); changed.push(nextID++); }
+      changed = [...new Set(changed)].filter(id => notes.has(id));
+      let before = ordered;
+      ordered = S.reorder(ordered, changed.map(id => notes.get(id)), [...changed, ...gone], compare);
+      assert.notEqual(ordered, before, "the previous list is left as it was");
+      assert.deepEqual(ids(ordered), ids(Array.from(notes.values()).sort(compare)), `${sort}, step ${step}`);
+      for (let text of ["", "e", "carnet", "note 1", "zz"]) {
+        let query = S.parseQuery(text), pinID = pick([...notes.keys()]);
+        let kept = S.search(ordered, query, { pinID, sorted: true });
+        let fresh = S.search(notes.values(), query, { sort, collator, pinID });
+        assert.deepEqual(ids(kept.items), ids(fresh.items), `${sort}, step ${step}, "${text}"`);
+        assert.equal(kept.best, fresh.best);
+      }
+    }
+    // Many changes at once are sorted in, not inserted one by one.
+    let batch = Array.from({ length: 200 }, () => make(nextID++));
+    for (let entry of batch) notes.set(entry.id, entry);
+    ordered = S.reorder(ordered, batch, batch.map(entry => entry.id), compare);
+    assert.deepEqual(ids(ordered), ids(Array.from(notes.values()).sort(compare)));
+  }
+  assert.deepEqual(plain(S.reorder([], [], [], S.comparator())), []);
+});
+
+test("an excerpt maps only the passage it shows, whatever the characters before it", () => {
+  // Characters that change length when folded sit before the match.
+  let lead = "Cœur d’œuvre, e\u0301te\u0301 a\u0300 Sète, 𝒳 et 😀, ﬁn de Straße. ".repeat(4);
+  let entry = note(1, `<h1>Titre</h1><p>${lead}Le phare d’Eckmühl, enfin.</p>`);
+  let found = S.excerpt(entry, S.parseQuery("eckmuhl"), 80);
+  assert.deepEqual(plain(found.ranges).map(([start, end]) => found.text.slice(start, end)), ["Eckmühl"]);
+  assert.ok(found.text.startsWith("… "));
+  assert.equal("_bodyMap" in entry, false, "nothing is kept on the note");
+
+  // Decomposed accents inside the match: the highlight covers the marks too.
+  let marks = note(2, `<h1>Titre</h1><p>${"mot ".repeat(30)}re\u0301sume\u0301 final</p>`);
+  let accent = S.excerpt(marks, S.parseQuery("resume"), 60);
+  assert.deepEqual(plain(accent.ranges).map(([start, end]) => accent.text.slice(start, end)), ["re\u0301sume\u0301"]);
+
+  // No lone half of a pair at either end of the passage.
+  let lone = /^[\udc00-\udfff]|[\ud800-\udbff]$/;
+  let pairs = note(3, `<h1>Titre</h1><p>${"😀".repeat(40)}cible${"😀".repeat(200)}</p>`);
+  for (let length of [40, 41, 80, 81]) {
+    let cut = S.excerpt(pairs, S.parseQuery("cible"), length);
+    assert.equal(lone.test(cut.text.replace(/^… /, "")), false, `length ${length}`);
+    assert.equal(cut.text.slice(...cut.ranges[0]), "cible");
+    assert.equal(lone.test(S.excerpt(pairs, S.parseQuery(""), length).text), false);
+  }
+
+  // A match that the cut interrupts is highlighted as far as it shows.
+  let edge = note(4, `<h1>Titre</h1><p>${"a ".repeat(10)}bibliothèque</p>`);
+  let clipped = S.excerpt(edge, S.parseQuery("bibliotheque"), 25);
+  assert.equal(clipped.text, "a a a a a a a a a a bibli");
+  assert.deepEqual(plain(clipped.ranges), [[20, 25]]);
+
+  // Found only in a tag, or only after the text: the text is shown from its beginning.
+  let tagged = note(5, "<h1>Titre</h1><p>Un texte sans le mot.</p>", { tags: ["lecture"] });
+  assert.deepEqual(plain(S.excerpt(tagged, S.parseQuery("lecture"), 40)), { text: "Un texte sans le mot.", ranges: [] });
+  let boundary = note(6, "<h1>Titre</h1><p>fin du texte lec</p>", { tags: ["ture"] });
+  assert.deepEqual(plain(S.excerpt(boundary, S.parseQuery("lec ture"), 40).ranges), [[13, 16]]);
+});
+
+test("the excerpt of a very long note costs neither time nor memory", () => {
+  let paragraph = "<p>Vent d’ouest, mer calme, rien à signaler sur la route du large.</p>";
+  let entry = note(1, `<h1>Journal</h1>${paragraph.repeat(60000)}<p>Enfin l’aiguille.</p>`);
+  assert.ok(entry.body.length > 3e6);
+  let query = S.parseQuery("aiguille");
+  let started = process.hrtime.bigint();
+  let found = S.excerpt(entry, query, 200);
+  let elapsed = Number(process.hrtime.bigint() - started) / 1e6;
+  assert.equal(found.text.slice(...found.ranges[0]), "aiguille");
+  assert.ok(elapsed < 250, `took ${elapsed.toFixed(0)} ms`);
+  let own = Object.keys(entry).filter(name => Array.isArray(entry[name]) || (entry[name] && typeof entry[name] === "object"));
+  assert.deepEqual(own, ["tags"], "no map of the note is kept");
+});
+
+test("sorting by title ignores quotation marks and leading punctuation", () => {
+  let collator = new Intl.Collator("fr", { numeric: true, sensitivity: "base" });
+  let entries = ["Zotero", "« Tout est note »", "(brouillon) Marées", "Écrire", "“Atlas”", "Note 10", "Note 2", "…suite"]
+    .map((title, index) => note(index + 1, `<h1>${title}</h1>`));
+  let sorted = S.search(entries, S.parseQuery(""), { sort: "title", collator }).items.map(entry => entry.title);
+  assert.deepEqual(plain(sorted), ["“Atlas”", "(brouillon) Marées", "Écrire", "Note 2", "Note 10", "…suite", "« Tout est note »", "Zotero"]);
+});

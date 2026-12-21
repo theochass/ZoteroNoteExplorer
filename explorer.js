@@ -4,8 +4,24 @@
 var NoteExplorer = class NoteExplorer {
   // Zotero_Tabs splits tab types on "-", so the type must not contain one.
   static TAB_TYPE = "noteexplorer";
-  static ROW_HEIGHT = { side: 66, stack: 28 };
+  // Row heights at normal text size: with two lines of text, with one, without any.
+  static ROW_HEIGHT = { side: 66, stack: 28, line: 28 };
   static MIN_LIST = 180;
+  static ZOOM = { min: 60, max: 300 };
+
+  static clampZoom(value) {
+    value = Number(value);
+    if (!Number.isFinite(value) || value <= 0) return 100;
+    return Math.max(NoteExplorer.ZOOM.min, Math.min(NoteExplorer.ZOOM.max, value));
+  }
+
+  // Zoom ratio for one wheel event. A trackpad pinch reaches the window as
+  // ctrl+wheel with small pixel deltas; a wheel reports lines, or larger ones.
+  static zoomFactor(deltaY, deltaMode, pinch) {
+    let pixels = deltaMode === 1 ? deltaY * 20 : deltaMode === 2 ? deltaY * 400 : deltaY;
+    let step = -pixels * (pinch && deltaMode === 0 ? 0.01 : 0.002);
+    return Math.exp(Math.max(-0.25, Math.min(0.25, step)));
+  }
 
   constructor(window, rootURI, version) {
     this.window = window;
@@ -20,12 +36,21 @@ var NoteExplorer = class NoteExplorer {
     let sort = this.getPref("sort"), layout = this.getPref("layout");
     this.sort = ["modified", "added", "title"].includes(sort) ? sort : "modified";
     this.layout = layout === "stack" ? "stack" : "side";
+    this.previews = this.getPref("previews") !== false;
+    // Text sizes in percent, one for the list and one for the note.
+    this.zoom = {
+      list: Math.round(NoteExplorer.clampZoom(this.getPref("listZoom"))),
+      note: Math.round(NoteExplorer.clampZoom(this.getPref("noteZoom")))
+    };
+    // Unrounded, so that the small steps of a pinch add up.
+    this.zoomExact = { ...this.zoom };
     this.sizes = {
       side: Math.max(NoteExplorer.MIN_LIST, Number(this.getPref("listWidth")) || 320),
       stack: Math.max(NoteExplorer.MIN_LIST, Number(this.getPref("listHeight")) || 220)
     };
     try { this.collator = new Intl.Collator(Zotero.locale, { numeric: true, sensitivity: "base" }); }
     catch { this.collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }); }
+    this.compare = NoteSearch.comparator(this.sort, this.collator);
   }
 
   getPref(name) {
@@ -163,7 +188,9 @@ var NoteExplorer = class NoteExplorer {
   onTabEvent() {
     if (this.dead) return;
     this.syncActive();
-    if (this.tab) this.setPref("tabActive", this.doc.documentElement.hasAttribute("znx-active"));
+    if (!this.tab) return;
+    let active = this.doc.documentElement.hasAttribute("znx-active");
+    if (this.getPref("tabActive") !== active) this.setPref("tabActive", active);
   }
 
   // The context pane belongs to reader and note tabs; a stylesheet rule keyed
@@ -234,6 +261,7 @@ var NoteExplorer = class NoteExplorer {
     this.window.clearTimeout(this.editorTimer);
     this.window.cancelAnimationFrame(this.frame);
     this.frame = 0;
+    if (this.zoomTimer) this.saveZoom();
     // Zotero removes the tab's content after this returns. The editor can only
     // hand over unsaved text, and shut down cleanly, while its frame is alive.
     try { this.editor?.destroy(); }
@@ -261,18 +289,27 @@ var NoteExplorer = class NoteExplorer {
     this.setPref("libraryID", libraryID);
     this.results = [];
     this.positions = new Map();
+    this.ordered = null;
+    this.loadFailed = false;
     this.selectedID = null;
     this.window.clearTimeout(this.editorTimer);
     this.showSelected();
     let store = this.store = new NoteStore(libraryID, change => {
       if (this.store === store) this.onStoreChange(change);
     });
-    store.load().catch(error => Zotero.logError(error));
+    // The store has logged the failure; the tab says that it has no notes to show.
+    store.load().catch(() => {
+      if (this.store !== store) return;
+      this.loadFailed = true;
+      this.updateChrome();
+    });
     this.paint();
   }
 
   build() {
-    let root = this.root = this.el("div", { id: "znx-root", "data-layout": this.layout, "data-note": "none" });
+    let root = this.root = this.el("div", {
+      id: "znx-root", "data-layout": this.layout, "data-previews": String(this.previews), "data-note": "none"
+    });
     this.input = this.el("input", {
       class: "znx-query", type: "text", placeholder: this.t("placeholder"), "aria-label": this.t("placeholder"),
       spellcheck: "false", autocomplete: "off"
@@ -322,6 +359,8 @@ var NoteExplorer = class NoteExplorer {
     popups.append(this.optionsMenu, this.rowMenu);
     this.tab.container.append(root, popups);
     this.applySize();
+    this.applyListZoom();
+    this.applyNoteZoom();
 
     this.input.addEventListener("input", () => this.setQuery(this.input.value));
     this.input.addEventListener("keydown", event => this.onQueryKey(event));
@@ -338,6 +377,9 @@ var NoteExplorer = class NoteExplorer {
     this.list.addEventListener("keydown", event => this.onListKey(event));
     this.list.addEventListener("contextmenu", event => this.onListContext(event));
     this.splitter.addEventListener("pointerdown", event => this.onSplitterDown(event));
+    // Not passive: zooming must be able to cancel the scrolling. Capturing:
+    // the wheel also arrives from inside the editor's frame.
+    root.addEventListener("wheel", event => this.onWheel(event), { capture: true, passive: false });
     root.addEventListener("keydown", event => this.onRootKeyCapture(event), true);
     root.addEventListener("keydown", event => this.onRootKey(event));
     root.addEventListener("focusin", () => {
@@ -351,9 +393,10 @@ var NoteExplorer = class NoteExplorer {
   // ---- Data -------------------------------------------------------------------
 
   search(pinID) {
-    let { items, best } = NoteSearch.search(this.store?.loaded ? this.store.notes.values() : [], this.query, {
-      sort: this.sort, pinID, collator: this.collator
-    });
+    let notes = this.store?.loaded ? this.store.notes : null;
+    // The notes in list order, kept from one keystroke to the next.
+    if (notes && this.ordered?.length !== notes.size) this.ordered = Array.from(notes.values()).sort(this.compare);
+    let { items, best } = NoteSearch.search(notes ? this.ordered : [], this.query, { pinID, sorted: true });
     this.results = items;
     this.positions = new Map(items.map((entry, index) => [entry.id, index]));
     return best;
@@ -378,8 +421,14 @@ var NoteExplorer = class NoteExplorer {
 
   onStoreChange(change) {
     if (!this.tab) return;
+    if (change.reset || !this.ordered) this.ordered = null;
+    else {
+      let notes = this.store.notes;
+      this.ordered = NoteSearch.reorder(this.ordered, change.changed.map(id => notes.get(id)).filter(Boolean),
+        change.changed.concat(change.removed), this.compare);
+    }
     let before = this.positions.get(this.selectedID);
-    let wasVisible = before !== undefined && this.isVisible(before);
+    let wasVisible = this.selectedVisible();
     let best = this.search(this.selectedID);
     if (change.reset && this.selectedID == null && best != null) {
       // Text typed while the notes were still loading.
@@ -387,7 +436,9 @@ var NoteExplorer = class NoteExplorer {
       return;
     }
     if (this.selectedID != null && !this.store.notes.has(this.selectedID)) {
-      // The selected note was trashed or deleted: move to its neighbour.
+      // The selected note was trashed or deleted: move to its neighbour, and
+      // out of the editor, so that typing does not carry on into another note.
+      if (this.editorFocused()) this.focusSearch();
       let next = this.results[Math.min(before ?? 0, this.results.length - 1)];
       this.select(next ? next.id : null, { now: true });
       return;
@@ -398,18 +449,127 @@ var NoteExplorer = class NoteExplorer {
   setSort(sort) {
     this.sort = sort;
     this.setPref("sort", sort);
+    this.compare = NoteSearch.comparator(sort, this.collator);
+    this.ordered = null;
     this.stamp++;
     this.search(this.selectedID);
     this.paint(this.selectedID);
   }
 
   setLayout(layout) {
-    this.layout = layout;
-    this.setPref("layout", layout);
-    this.root.setAttribute("data-layout", layout);
-    this.stamp++;
-    this.applySize();
+    this.relayout(() => {
+      this.layout = layout;
+      this.setPref("layout", layout);
+      this.root.setAttribute("data-layout", layout);
+      this.applySize();
+    });
     this.paint(this.selectedID);
+  }
+
+  // With previews each note shows some of its text; without, the list is a
+  // plain column of titles, as in Notational Velocity's sidebar.
+  setPreviews(previews) {
+    let visible = this.selectedVisible();
+    this.relayout(() => {
+      this.previews = previews;
+      this.setPref("previews", previews);
+      this.root.setAttribute("data-previews", String(previews));
+    });
+    this.stamp++;
+    this.paint(visible ? this.selectedID : null);
+  }
+
+  // Change something that alters the height of the rows, keeping in place the
+  // row that is `offset` pixels below the top of the list.
+  relayout(change, offset = 0) {
+    let position = (this.list.scrollTop + offset) / this.rowHeight;
+    change();
+    this.applyListZoom();
+    this.list.scrollTop = Math.max(0, Math.round(position * this.rowHeight - offset));
+  }
+
+  // ---- Text size --------------------------------------------------------------
+
+  // Ctrl or Cmd with the wheel, or a pinch, changes the size of the text under
+  // the pointer: the list's or the note's.
+  onWheel(event) {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.deltaY) return;
+    let region = this.regionAt(event), offset = 0;
+    if (region === "list" && event.target?.ownerDocument === this.doc) {
+      offset = Math.max(0, Math.min(this.list.clientHeight, event.clientY - this.list.getBoundingClientRect().top));
+    }
+    let before = this.zoomExact[region];
+    let value = before * NoteExplorer.zoomFactor(event.deltaY, event.deltaMode, event.ctrlKey);
+    // A gesture that passes through the normal size stops there.
+    if ((before - 100) * (value - 100) < 0) value = 100;
+    this.setZoom(region, value, offset);
+  }
+
+  // One wheel gesture keeps the target it started on, so the pointer's
+  // position decides, not the target.
+  regionAt(event) {
+    let x = event.clientX, y = event.clientY;
+    let view = event.target?.ownerGlobal;
+    if (view && view !== this.window) {
+      // From the editor's frame, whose coordinates start at its own corner.
+      let frame = this.editor.querySelector("#editor-view")?.getBoundingClientRect();
+      if (!frame) return "note";
+      x += frame.left;
+      y += frame.top;
+    }
+    let rect = this.editorPane.getBoundingClientRect();
+    return x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom ? "note" : "list";
+  }
+
+  setZoom(region, value, offset = 0) {
+    value = this.zoomExact[region] = NoteExplorer.clampZoom(value);
+    let rounded = Math.round(value);
+    if (rounded === this.zoom[region]) return;
+    if (region === "list") {
+      this.relayout(() => { this.zoom.list = rounded; }, offset);
+      this.paint();
+    }
+    else {
+      this.zoom.note = rounded;
+      this.applyNoteZoom();
+    }
+    // A gesture is many steps: remember the size once it has settled.
+    this.window.clearTimeout(this.zoomTimer);
+    this.zoomTimer = this.window.setTimeout(() => this.saveZoom(), 400);
+  }
+
+  resetZoom() {
+    this.setZoom("list", 100);
+    this.setZoom("note", 100);
+  }
+
+  saveZoom() {
+    this.window.clearTimeout(this.zoomTimer);
+    this.zoomTimer = null;
+    for (let [name, value] of [["listZoom", this.zoom.list], ["noteZoom", this.zoom.note]]) {
+      if (this.getPref(name) !== value) this.setPref(name, value);
+    }
+  }
+
+  applyListZoom() {
+    this.root.style.setProperty("--znx-zoom", String(this.zoom.list / 100));
+    this.root.style.setProperty("--znx-row", this.rowHeight + "px");
+    this.spacer.style.height = this.results.length * this.rowHeight + "px";
+  }
+
+  // The note is zoomed through the text zoom of the editor's frame, which
+  // leaves the editor's toolbar at its size and Zotero's own setting alone.
+  applyNoteZoom() {
+    try {
+      let context = this.editor?.querySelector("#editor-view")?.browsingContext;
+      if (context) context.textZoom = this.zoom.note / 100;
+    }
+    catch (error) {
+      Zotero.logError(error);
+    }
   }
 
   applySize() {
@@ -419,7 +579,13 @@ var NoteExplorer = class NoteExplorer {
   // ---- List -------------------------------------------------------------------
 
   get rowHeight() {
-    return NoteExplorer.ROW_HEIGHT[this.layout];
+    let base = NoteExplorer.ROW_HEIGHT[this.previews ? this.layout : "line"];
+    return Math.max(12, Math.round(base * this.zoom.list / 100));
+  }
+
+  selectedVisible() {
+    let index = this.positions.get(this.selectedID);
+    return index !== undefined && this.isVisible(index);
   }
 
   isVisible(index) {
@@ -512,8 +678,11 @@ var NoteExplorer = class NoteExplorer {
     let title = NoteSearch.title(entry, this.query);
     row._title.classList.toggle("znx-untitled", !title.text);
     this.mark(row._title, title.text || this.t("untitled"), title.text ? title.ranges : []);
-    let excerpt = NoteSearch.excerpt(entry, this.query, 200);
-    this.mark(row._excerpt, excerpt.text, excerpt.ranges);
+    if (this.previews) {
+      let excerpt = NoteSearch.excerpt(entry, this.query, 200);
+      this.mark(row._excerpt, excerpt.text, excerpt.ranges);
+    }
+    else if (row._excerpt.firstChild) row._excerpt.textContent = "";
     row._date.textContent = this.formatDate(this.sort === "added" ? entry.added : entry.modified);
     row._entry = entry;
     row._stamp = this.stamp;
@@ -555,7 +724,7 @@ var NoteExplorer = class NoteExplorer {
     let total = loaded ? this.store.notes.size : 0, shown = this.results.length;
     let number = value => value.toLocaleString(Zotero.locale || undefined);
     this.count.textContent = !loaded
-      ? this.t("loading")
+      ? this.t(this.loadFailed ? "loadError" : "loading")
       : this.query.terms.length
         ? this.t("countFiltered", { m: number(shown), n: number(total) })
         : total === 1 ? this.t("countOne") : this.t("count", { n: number(total) });
@@ -613,7 +782,9 @@ var NoteExplorer = class NoteExplorer {
   async showSelected() {
     let token = ++this.editorToken, id = this.selectedID;
     if (id == null) {
-      // The editor keeps its last note behind the placeholder, hidden.
+      // The editor keeps its last note behind the placeholder, hidden, and
+      // must not keep the keyboard there.
+      if (this.root && this.editorFocused()) this.focusSearch();
       this.root?.setAttribute("data-note", "none");
       return;
     }
@@ -623,6 +794,7 @@ var NoteExplorer = class NoteExplorer {
       this.editor.mode = item.isEditable() ? "edit" : "view";
       this.editor.viewMode = "library";
       this.editor.item = item;
+      this.applyNoteZoom();
       this.root.setAttribute("data-note", "shown");
     }
     catch (error) {
@@ -853,17 +1025,30 @@ var NoteExplorer = class NoteExplorer {
     for (let [value, label] of [["side", "layoutSide"], ["stack", "layoutStack"]]) {
       radio("layout", value, this.t(label), this.layout === value);
     }
+    let previews = this.xul("menuitem", { type: "checkbox", label: this.t("previews"), "data-group": "previews" });
+    if (this.previews) previews.setAttribute("checked", "true");
+    menu.append(previews);
     let libraries = this.libraries();
     if (libraries.length > 1) {
       menu.append(this.xul("menuseparator"));
       for (let library of libraries) radio("library", library.libraryID, library.name, library.libraryID === this.libraryID);
     }
+    menu.append(this.xul("menuseparator"));
+    let zoomed = this.zoom.list !== 100 || this.zoom.note !== 100;
+    let reset = this.xul("menuitem", {
+      label: zoomed ? this.t("zoomResetAt", { list: this.zoom.list, note: this.zoom.note }) : this.t("zoomReset"),
+      "data-group": "zoom"
+    });
+    if (!zoomed) reset.setAttribute("disabled", "true");
+    menu.append(reset);
   }
 
   onOptionsCommand(item) {
     let group = item.getAttribute("data-group"), value = item.getAttribute("data-value");
     if (group === "sort" && value !== this.sort) this.setSort(value);
     else if (group === "layout" && value !== this.layout) this.setLayout(value);
+    else if (group === "previews") this.setPreviews(!this.previews);
+    else if (group === "zoom") this.resetZoom();
     else if (group === "library" && Number(value) !== this.libraryID) {
       this.clearQuery();
       this.setLibrary(Number(value));

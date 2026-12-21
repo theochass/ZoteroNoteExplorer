@@ -8,7 +8,7 @@ Un explorateur de notes indépendantes dans Zotero, à la manière de Notational
 
 Il faut Zotero 10.
 
-1. Récupérer `ZoteroNoteExplorer-0.1.0.xpi` (dossier `dist/` après construction, voir plus bas).
+1. Récupérer `ZoteroNoteExplorer-0.2.0.xpi` (dossier `dist/` après construction, voir plus bas).
 2. Dans Zotero : **Outils → Extensions**, roue dentée, **Install Plugin From File…**, puis choisir le fichier.
 
 L'explorateur s'ouvre ensuite par **Outils → Explorateur de notes**, par le bouton en forme de note à droite de la barre d'onglets, ou par ⇧⌘E (Ctrl+Maj+E sous Windows et Linux).
@@ -46,8 +46,15 @@ Un mot est trouvé même au milieu d'un autre : `lecture` trouve « relecture »
 | Tab | passer du champ à l'éditeur, quand une note est sélectionnée |
 | Échap | depuis l'éditeur : retour au champ ; dans le champ : effacer la recherche |
 | Suppr ou ⌫ | dans la liste : mettre la note à la corbeille, après confirmation |
+| ⌘ + molette | agrandir ou réduire le texte sous le pointeur |
 
 Sous Windows et Linux, Ctrl remplace ⌘.
+
+### Taille du texte
+
+⌘ (ou Ctrl) avec la molette, ou un pincement au trackpad, change la taille du texte qui se trouve sous le pointeur : celui de la liste et du champ de recherche, ou celui de la note. Les deux tailles sont indépendantes et mémorisées. « Rétablir la taille du texte », dans le menu ⋯, revient à la taille normale.
+
+Ce réglage est propre à l'explorateur : la taille de police des notes choisie dans Zotero ne change pas.
 
 ### Options
 
@@ -55,9 +62,12 @@ Le bouton ⋯ à droite du champ propose :
 
 - le tri par date de modification, par date de création ou par titre ;
 - la disposition, liste à gauche ou liste en haut ;
+- « Afficher les extraits » : décoché, la liste ne montre plus que les titres et les dates, comme la barre latérale de nvALT. La recherche porte toujours sur le texte ;
 - le choix de la bibliothèque, s'il y en a plusieurs. Une bibliothèque de groupe en lecture seule peut être consultée, pas modifiée.
 
 La séparation entre la liste et l'éditeur se déplace à la souris. Un clic droit sur une note permet de l'afficher dans la bibliothèque, de l'ouvrir dans une fenêtre séparée ou de la mettre à la corbeille.
+
+![Liste de titres seuls, extraits masqués](docs/images/explorer-titres.png)
 
 ![Disposition « liste en haut »](docs/images/explorer-liste-en-haut.png)
 

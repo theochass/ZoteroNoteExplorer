@@ -198,6 +198,8 @@ test("Enter creates a note titled with the search text when none is selected", a
   assert.equal(explorer.root.getAttribute("data-focus"), "editor");
   assert.equal(explorer.hint.hidden, true);
   assert.equal(Zotero.errors.length, 0);
+  await sleep(80);
+  assert.deepEqual(explorer.editor.frame.caret, ["all", "end"], "the caret goes under the new title");
 });
 
 test("Enter edits the selected note; Escape comes back to the field, then clears it", async () => {
@@ -411,9 +413,11 @@ test("the options menu sorts, changes the layout and switches library", async ()
   let items = explorer.optionsMenu.querySelectorAll("menuitem");
   assert.deepEqual(items.map(item => item.getAttribute("label")), [
     "Trier par date de modification", "Trier par date de création", "Trier par titre",
-    "Liste à gauche", "Liste en haut", "Ma bibliothèque", "Groupe"
+    "Liste à gauche", "Liste en haut", "Afficher les extraits", "Ma bibliothèque", "Groupe", "Rétablir la taille du texte"
   ]);
-  assert.deepEqual(items.filter(item => item.hasAttribute("checked")).map(item => item.getAttribute("data-value")), ["modified", "side", "1"]);
+  assert.deepEqual(items.filter(item => item.hasAttribute("checked")).map(item => item.getAttribute("data-value") || item.getAttribute("data-group")),
+    ["modified", "side", "previews", "1"]);
+  assert.equal(items.at(-1).getAttribute("disabled"), "true", "nothing to reset at the normal size");
 
   explorer.input.dispatchEvent(key("ArrowDown"));
   let selected = explorer.selectedID;
@@ -487,6 +491,291 @@ test("only the rows in view exist, however many notes there are", async () => {
   type(explorer, "note 0042");
   assert.equal(explorer.list.scrollTop, 0);
   assert.deepEqual(shownRows(explorer), ["Note 0042"]);
+});
+
+// The explorer as it is laid out on screen: list on the left, note on the right.
+function place(explorer) {
+  explorer.list.rect = { left: 0, top: 50, width: 320, height: 600 };
+  explorer.editorPane.rect = { left: 320, top: 50, width: 480, height: 550 };
+  explorer.editor.frame.rect = { left: 320, top: 90, width: 480, height: 400 };
+}
+const wheel = (init = {}) => ({ type: "wheel", deltaY: -100, deltaMode: 0, clientX: 10, clientY: 50, ...init });
+// A wheel event that started in the editor's frame: its target and its coordinates belong to the frame.
+const inFrame = (init = {}) => wheel({ target: { ownerGlobal: {}, ownerDocument: {} }, clientX: 100, clientY: 100, ...init });
+const fiftyNotes = Array.from({ length: 50 }, (_, index) => `<h1>Note ${String(index).padStart(2, "0")}</h1><p>texte</p>`);
+
+test("the zoom step follows the wheel, faster for a pinch, and is symmetrical", () => {
+  let { NoteExplorer } = setup().scope;
+  let near = (value, expected) => assert.ok(Math.abs(value - expected) < 1e-9, `${value} is not ${expected}`);
+  near(NoteExplorer.zoomFactor(-3, 1, false), Math.exp(0.12));
+  near(NoteExplorer.zoomFactor(-3, 1, false) * NoteExplorer.zoomFactor(3, 1, false), 1);
+  near(NoteExplorer.zoomFactor(-10, 0, true), Math.exp(0.1));
+  near(NoteExplorer.zoomFactor(-10, 0, false), Math.exp(0.02));
+  near(NoteExplorer.zoomFactor(-5000, 0, false), Math.exp(0.25));
+  near(NoteExplorer.zoomFactor(1, 2, false), Math.exp(-0.25));
+  assert.equal(NoteExplorer.zoomFactor(0, 0, true), 1);
+  for (let [value, expected] of [[100, 100], [10, 60], [5000, 300], ["abc", 100], [undefined, 100], [-3, 100], ["150", 150]]) {
+    assert.equal(NoteExplorer.clampZoom(value), expected);
+  }
+});
+
+test("Ctrl or Cmd with the wheel over the list changes its text size and keeps the row under the pointer", async () => {
+  let { explorer, Zotero } = await opened({ notes: fiftyNotes, prefs: { sort: "title" } });
+  place(explorer);
+  let plainWheel = wheel();
+  rows(explorer)[0].dispatchEvent(plainWheel);
+  assert.notEqual(plainWheel.defaultPrevented, true, "an ordinary scroll is left alone");
+  assert.equal(explorer.zoom.list, 100);
+  assert.equal(explorer.root.style["--znx-zoom"], "1");
+  assert.equal(explorer.root.style["--znx-row"], "66px");
+
+  explorer.list.scrollTop = 10 * 66;
+  explorer.list.dispatchEvent({ type: "scroll" });
+  await sleep(5);
+  let zoom = wheel({ ctrlKey: true });
+  rows(explorer)[0].dispatchEvent(zoom);
+  assert.equal(zoom.defaultPrevented, true);
+  assert.equal(explorer.zoom.list, 128);
+  assert.equal(explorer.zoom.note, 100);
+  assert.equal(explorer.root.style["--znx-zoom"], "1.28");
+  assert.equal(explorer.root.style["--znx-row"], "84px");
+  assert.equal(explorer.spacer.style.height, 50 * 84 + "px");
+  assert.equal(explorer.list.scrollTop, 10 * 84, "the row at the pointer has not moved");
+  assert.ok(shownRows(explorer).includes("Note 10"));
+  for (let row of rows(explorer)) assert.equal(row.style.transform, `translateY(${row._index * 84}px)`);
+  assert.equal(explorer.editor.frame.browsingContext.textZoom, 1);
+
+  // Cmd with a wheel takes smaller steps than a pinch.
+  explorer.list.dispatchEvent(wheel({ metaKey: true, deltaY: 100 }));
+  assert.equal(explorer.zoom.list, 105);
+  // A wheel with no vertical movement, or with Alt, changes nothing.
+  let flat = wheel({ ctrlKey: true, deltaY: 0 });
+  explorer.list.dispatchEvent(flat);
+  assert.equal(flat.defaultPrevented, true);
+  let alt = wheel({ ctrlKey: true, altKey: true });
+  explorer.list.dispatchEvent(alt);
+  assert.notEqual(alt.defaultPrevented, true);
+  assert.equal(explorer.zoom.list, 105);
+
+  assert.equal(Zotero.Prefs.get("noteExplorer.listZoom"), 100, "saved once the gesture has settled");
+  await sleep(450);
+  assert.equal(Zotero.Prefs.get("noteExplorer.listZoom"), 105);
+  assert.equal(Zotero.Prefs.get("noteExplorer.noteZoom"), 100);
+});
+
+test("over the note, the wheel changes the size of the note's text only", async () => {
+  let { explorer, Zotero } = await opened({ notes: NOTES });
+  place(explorer);
+  type(explorer, "liste");
+  await sleep(130);
+  let frame = explorer.editor.frame;
+  let event = inFrame({ metaKey: true });
+  explorer.editor.dispatchEvent(event);
+  assert.equal(event.defaultPrevented, true, "the note does not scroll while it is zoomed");
+  assert.equal(explorer.zoom.note, 122);
+  assert.equal(frame.browsingContext.textZoom, 1.22);
+  assert.equal(explorer.zoom.list, 100);
+  assert.equal(explorer.root.style["--znx-row"], "66px");
+
+  // A gesture keeps the target it started on: the pointer's position decides.
+  explorer.editor.dispatchEvent(inFrame({ ctrlKey: true, clientX: -281, clientY: 20 }));
+  assert.equal(explorer.zoom.note, 122);
+  assert.equal(explorer.zoom.list, 128);
+  // Over the editor's own boxes under the frame, and over the empty pane.
+  explorer.editor.dispatchEvent(inFrame({ metaKey: true, clientY: 450, deltaY: 100 }));
+  assert.equal(explorer.zoom.note, 100);
+  explorer.editorPane.dispatchEvent(wheel({ metaKey: true, clientX: 500, clientY: 300 }));
+  assert.equal(explorer.zoom.note, 122);
+
+  // The size follows from one note to the next.
+  frame.browsingContext.textZoom = 1;
+  type(explorer, "carnet");
+  await sleep(130);
+  assert.equal(frame.browsingContext.textZoom, 1.22);
+  explorer.window.Zotero_Tabs.close(explorer.tab.id);
+  assert.equal(Zotero.Prefs.get("noteExplorer.noteZoom"), 122, "closing the tab does not lose a size just chosen");
+  assert.equal(Zotero.Prefs.get("noteExplorer.listZoom"), 128);
+});
+
+test("the text size stays within limits and stops at the normal size on its way through", async () => {
+  let { explorer } = await opened({ notes: NOTES });
+  place(explorer);
+  for (let step = 0; step < 12; step++) explorer.list.dispatchEvent(wheel({ ctrlKey: true }));
+  assert.equal(explorer.zoom.list, 300);
+  for (let step = 0; step < 12; step++) explorer.list.dispatchEvent(wheel({ ctrlKey: true, deltaY: 100 }));
+  assert.equal(explorer.zoom.list, 60);
+  assert.equal(explorer.root.style["--znx-row"], "40px");
+
+  explorer.setZoom("list", 110);
+  explorer.list.dispatchEvent(wheel({ ctrlKey: true, deltaY: 100 }));
+  assert.equal(explorer.zoom.list, 100);
+  explorer.list.dispatchEvent(wheel({ ctrlKey: true, deltaY: 100 }));
+  assert.equal(explorer.zoom.list, 78);
+  // Small steps of a pinch add up even when each is under one percent.
+  explorer.setZoom("note", 100);
+  for (let step = 0; step < 10; step++) explorer.editor.dispatchEvent(inFrame({ ctrlKey: true, deltaY: -0.4 }));
+  assert.equal(explorer.zoom.note, 104);
+});
+
+test("the menu resets both text sizes", async () => {
+  let { explorer, Zotero } = await opened({ notes: NOTES });
+  place(explorer);
+  explorer.list.dispatchEvent(wheel({ ctrlKey: true }));
+  explorer.editor.dispatchEvent(inFrame({ metaKey: true }));
+  explorer.optionsButton.dispatchEvent({ type: "click" });
+  let reset = explorer.optionsMenu.querySelector('[data-group="zoom"]');
+  assert.equal(reset.getAttribute("label"), "Rétablir la taille du texte (liste 128 %, note 122 %)");
+  assert.equal(reset.hasAttribute("disabled"), false);
+  reset.dispatchEvent({ type: "command" });
+  assert.deepEqual({ ...explorer.zoom }, { list: 100, note: 100 });
+  assert.equal(explorer.root.style["--znx-zoom"], "1");
+  assert.equal(explorer.root.style["--znx-row"], "66px");
+  assert.equal(explorer.editor.frame.browsingContext.textZoom, 1);
+  await sleep(450);
+  assert.equal(Zotero.Prefs.get("noteExplorer.listZoom"), 100);
+  assert.equal(Zotero.Prefs.get("noteExplorer.noteZoom"), 100);
+});
+
+test("text sizes and the previews setting are restored, and odd values ignored", async () => {
+  let { explorer } = await opened({ notes: NOTES, prefs: { listZoom: 150, noteZoom: 200, previews: false } });
+  assert.equal(explorer.root.getAttribute("data-previews"), "false");
+  assert.equal(explorer.root.style["--znx-zoom"], "1.5");
+  assert.equal(explorer.root.style["--znx-row"], "42px");
+  assert.equal(rows(explorer)[1].style.transform, "translateY(42px)");
+  type(explorer, "liste");
+  await sleep(130);
+  assert.equal(explorer.editor.frame.browsingContext.textZoom, 2);
+
+  let odd = await opened({ notes: NOTES, prefs: { listZoom: "abc", noteZoom: 5000, previews: "no" } });
+  assert.deepEqual({ ...odd.explorer.zoom }, { list: 100, note: 300 });
+  assert.equal(odd.explorer.previews, true);
+});
+
+test("without previews the list is a column of titles, in either layout", async () => {
+  let { explorer, Zotero } = await opened({ notes: fiftyNotes, prefs: { sort: "title" } });
+  place(explorer);
+  let choose = (group, value) => {
+    explorer.optionsButton.dispatchEvent({ type: "click" });
+    let selector = value ? `[data-group="${group}"][data-value="${value}"]` : `[data-group="${group}"]`;
+    explorer.optionsMenu.querySelector(selector).dispatchEvent({ type: "command" });
+  };
+  let excerpts = () => rows(explorer).map(row => row.querySelector(".znx-excerpt").textContent);
+  assert.equal(explorer.root.getAttribute("data-previews"), "true");
+  assert.ok(excerpts().every(text => text === "texte"));
+
+  explorer.list.scrollTop = 20 * 66;
+  explorer.list.dispatchEvent({ type: "scroll" });
+  await sleep(5);
+  choose("previews");
+  assert.equal(explorer.root.getAttribute("data-previews"), "false");
+  assert.equal(Zotero.Prefs.get("noteExplorer.previews"), false);
+  assert.equal(explorer.root.style["--znx-row"], "28px");
+  assert.equal(explorer.spacer.style.height, 50 * 28 + "px");
+  assert.equal(explorer.list.scrollTop, 20 * 28, "the list stays on the same notes");
+  assert.ok(shownRows(explorer).includes("Note 20"));
+  assert.ok(excerpts().every(text => text === ""));
+  for (let row of rows(explorer)) assert.equal(row.style.transform, `translateY(${row._index * 28}px)`);
+  explorer.optionsButton.dispatchEvent({ type: "click" });
+  assert.equal(explorer.optionsMenu.querySelector('[data-group="previews"]').hasAttribute("checked"), false);
+
+  // Searching still finds text that the list no longer shows.
+  type(explorer, "texte");
+  assert.equal(explorer.results.length, 50);
+  type(explorer, "");
+  choose("layout", "stack");
+  assert.equal(explorer.root.style["--znx-row"], "28px");
+  explorer.list.dispatchEvent(wheel({ ctrlKey: true }));
+  assert.equal(explorer.root.style["--znx-row"], "36px");
+  choose("previews");
+  assert.equal(explorer.root.getAttribute("data-previews"), "true");
+  assert.equal(explorer.root.style["--znx-row"], "36px");
+  assert.ok(excerpts().every(text => text === "texte"), "rows drawn without previews get their text back");
+  choose("layout", "side");
+  assert.equal(explorer.root.style["--znx-row"], "84px");
+});
+
+test("when the note being written disappears, the keyboard leaves the editor", async () => {
+  let { explorer, Zotero, document, ids } = await opened({ notes: NOTES });
+  type(explorer, "liste");
+  await explorer.focusEditor();
+  assert.equal(document.activeElement, explorer.editor);
+  await Zotero.Items.trashTx([ids[3]]);
+  await sleep(10);
+  assert.equal(explorer.selectedID, null, "nothing else matched");
+  assert.equal(document.activeElement, explorer.input, "typing must not carry on into a hidden note");
+
+  // With a neighbour to fall back on, it is shown but not given the keyboard.
+  type(explorer, "");
+  explorer.input.dispatchEvent(key("ArrowDown"));
+  await explorer.focusEditor();
+  let selected = explorer.selectedID;
+  Zotero.eraseNote(selected);
+  await sleep(10);
+  assert.notEqual(explorer.selectedID, null);
+  assert.notEqual(explorer.selectedID, selected);
+  assert.equal(explorer.editor.item.id, explorer.selectedID);
+  assert.equal(document.activeElement, explorer.input);
+  assert.equal(explorer.root.getAttribute("data-focus"), "search");
+});
+
+test("the list order is kept up to date through any sequence of changes", async () => {
+  let seed = 7;
+  let random = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+  let pick = list => list[Math.floor(random() * list.length)];
+  let words = ["carnet", "Écrire", "œuvre", "liste", "Zotero", "index", "marée", "été", "Note 2", "note 10"];
+  let note = () => `<h1>${pick(words)} ${pick(words)}</h1><p>${pick(words)}</p>`;
+  let stamp = () => `2027-0${1 + Math.floor(random() * 9)}-1${Math.floor(random() * 9)} 10:00:00`;
+  for (let sort of ["modified", "added", "title"]) {
+    let { explorer, Zotero, scope } = await opened({ notes: Array.from({ length: 40 }, note), prefs: { sort } });
+    let check = label => {
+      let expected = scope.NoteSearch.search(explorer.store.list(), explorer.query, {
+        sort, collator: explorer.collator, pinID: explorer.selectedID
+      });
+      assert.deepEqual(plain(explorer.results.map(entry => entry.id)), plain(expected.items.map(entry => entry.id)), `${sort}, ${label}`);
+      assert.equal(explorer.ordered.length, explorer.store.notes.size);
+    };
+    check("at start");
+    for (let step = 0; step < 60; step++) {
+      let ids = [...explorer.store.notes.keys()];
+      let action = pick(["edit", "edit", "edit", "add", "erase", "trash", "query"]);
+      if (action === "edit") Zotero.editNote(pick(ids), { note: note(), modified: stamp() });
+      else if (action === "add") Zotero.addNote(note(), { modified: Date.UTC(2027, Math.floor(random() * 9), 3) });
+      else if (action === "erase" && ids.length > 5) Zotero.eraseNote(pick(ids));
+      else if (action === "trash" && ids.length > 5) await Zotero.Items.trashTx([pick(ids)]);
+      else type(explorer, pick(["", "carnet", "e", "note 1", "zz"]));
+      await sleep(2);
+      check(`step ${step} (${action})`);
+    }
+    // A large batch takes the other path: one sort instead of many insertions.
+    for (let index = 0; index < 100; index++) Zotero.addNote(note(), { notify: false, modified: Date.UTC(2027, index % 9, 5) });
+    Zotero.Notifier.trigger("add", "item", [...Zotero.rows.keys()]);
+    await sleep(10);
+    check("after a batch");
+  }
+});
+
+test("a library that cannot be read says so instead of loading forever", async () => {
+  let context = setup({ notes: NOTES });
+  context.Zotero.DB.queryAsync = async () => { throw new Error("database is locked"); };
+  context.explorer.init();
+  context.explorer.open();
+  assert.equal(context.explorer.count.textContent, "Chargement des notes…");
+  await sleep(10);
+  assert.equal(context.explorer.count.textContent, "Lecture des notes impossible");
+  assert.equal(context.Zotero.errors.length, 1, "logged once");
+  assert.equal(context.explorer.hint.hidden, true);
+});
+
+test("the active-tab preference is written only when it changes", async () => {
+  let { explorer, tabs, Zotero } = await opened({ notes: NOTES });
+  let writes = () => Zotero.Prefs.writes.filter(name => name === "noteExplorer.tabActive").length;
+  assert.equal(writes(), 1);
+  Zotero.Notifier.trigger("add", "tab", ["another"]);
+  Zotero.Notifier.trigger("modify", "tab", ["another"]);
+  assert.equal(writes(), 1);
+  tabs.select("zotero-pane");
+  tabs.select(explorer.tab.id);
+  assert.equal(writes(), 3);
 });
 
 test("dragging the splitter resizes the list within limits and remembers the size", async () => {

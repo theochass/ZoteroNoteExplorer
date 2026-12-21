@@ -85,6 +85,31 @@ var NoteSearch = (() => {
     return low;
   }
 
+  // Index in text of the character that produced unit `target` of fold(text).
+  // Walks the text instead of keeping a map of it, which for a long note
+  // would cost several times the note's own size.
+  function unfoldIndex(text, target) {
+    let folded = 0;
+    for (let index = 0; index < text.length;) {
+      let size = 1, length = 1;
+      if (text.charCodeAt(index) >= 128) {
+        size = charSize(text, index);
+        length = foldChar(size === 1 ? text[index] : text.substr(index, size)).length;
+      }
+      if (folded + length > target) return index;
+      folded += length;
+      index += size;
+    }
+    return text.length;
+  }
+
+  // A cut at index would split a surrogate pair: move it after the pair.
+  function boundary(text, index) {
+    if (index <= 0 || index >= text.length) return Math.max(0, Math.min(text.length, index));
+    let code = text.charCodeAt(index), before = text.charCodeAt(index - 1);
+    return code >= 0xdc00 && code <= 0xdfff && before >= 0xd800 && before <= 0xdbff ? index + 1 : index;
+  }
+
   return {
     // Search form of a text: lower case, no diacritics, keyboard punctuation.
     fold(text) {
@@ -158,11 +183,14 @@ var NoteSearch = (() => {
       let newline = text.indexOf("\n");
       let title = newline < 0 ? text : text.slice(0, newline);
       let body = newline < 0 ? "" : text.slice(newline + 1);
-      let titleFolded = this.fold(title);
+      let titleFolded = this.fold(title), bodyFolded = this.fold(body);
       return {
         id, key, title, body, tags, added, modified, titleFolded,
         titleKey: this.prefixKey(titleFolded),
-        haystack: titleFolded + "\n" + this.fold(body) + (tags.length ? "\n" + this.fold(tags.join("\n")) : "")
+        // Title, text and tags in search form; the text is haystack[bodyAt, bodyEnd).
+        haystack: titleFolded + "\n" + bodyFolded + (tags.length ? "\n" + this.fold(tags.join("\n")) : ""),
+        bodyAt: titleFolded.length + 1,
+        bodyEnd: titleFolded.length + 1 + bodyFolded.length
       };
     },
 
@@ -188,26 +216,52 @@ var NoteSearch = (() => {
       return query.terms.every(term => entry.titleFolded.includes(term)) ? 2 : 3;
     },
 
-    // Matching notes, best title matches first, then in the chosen order.
-    // pinID keeps one note listed even if it stopped matching, so a note does
-    // not vanish from the list while it is being edited.
-    search(entries, query, { sort = "modified", pinID = null, collator = null } = {}) {
-      let searching = query.terms.length > 0;
-      let found = [];
-      for (let entry of entries) {
-        let tier = this.tier(entry, query);
-        if (tier < 0 && entry.id === pinID) tier = 3;
-        if (tier >= 0) found.push({ entry, tier });
-      }
+    // The order of the list: by title, or most recent first.
+    comparator(sort = "modified", collator = null) {
       let compare = collator ? (a, b) => collator.compare(a, b) : (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+      // By title, quotation marks and leading punctuation do not count:
+      // « Tout est note » is filed under T.
       let order = sort === "title"
-        ? (a, b) => compare(a.titleFolded, b.titleFolded) || b.modified - a.modified
+        ? (a, b) => compare(a.titleKey, b.titleKey) || compare(a.titleFolded, b.titleFolded) || b.modified - a.modified
         : sort === "added"
           ? (a, b) => b.added - a.added
           : (a, b) => b.modified - a.modified;
-      found.sort((a, b) => (searching ? a.tier - b.tier : 0) || order(a.entry, b.entry) || a.entry.id - b.entry.id);
-      let best = searching && query.key && found.length && found[0].tier <= 1 ? found[0].entry.id : null;
-      return { items: found.map(item => item.entry), best };
+      return (a, b) => order(a, b) || a.id - b.id;
+    },
+
+    // A sorted list brought up to date without sorting it again: the entries
+    // with these ids leave, then the given entries take their places.
+    reorder(ordered, entries, ids, compare) {
+      let drop = new Set(ids);
+      let next = drop.size ? ordered.filter(entry => !drop.has(entry.id)) : ordered.slice();
+      if (entries.length > 64) return next.concat(entries).sort(compare);
+      for (let entry of entries) {
+        let low = 0, high = next.length;
+        while (low < high) {
+          let middle = (low + high) >> 1;
+          if (compare(next[middle], entry) < 0) low = middle + 1;
+          else high = middle;
+        }
+        next.splice(low, 0, entry);
+      }
+      return next;
+    },
+
+    // Matching notes, best title matches first, then in the chosen order.
+    // pinID keeps one note listed even if it stopped matching, so a note does
+    // not vanish from the list while it is being edited. sorted: the entries
+    // already come in the chosen order, which saves sorting at every keystroke.
+    search(entries, query, { sort = "modified", pinID = null, collator = null, sorted = false } = {}) {
+      if (!sorted) entries = Array.from(entries).sort(this.comparator(sort, collator));
+      if (!query.terms.length) return { items: Array.isArray(entries) ? entries : Array.from(entries), best: null };
+      let tiers = [[], [], [], []];
+      for (let entry of entries) {
+        let tier = this.tier(entry, query);
+        if (tier < 0 && entry.id === pinID) tier = 3;
+        if (tier >= 0) tiers[tier].push(entry);
+      }
+      let best = query.key ? (tiers[0][0] || tiers[1][0])?.id ?? null : null;
+      return { items: tiers[0].concat(tiers[1], tiers[2], tiers[3]), best };
     },
 
     // Ranges [start, end) of text that match a term, between two offsets.
@@ -229,8 +283,7 @@ var NoteSearch = (() => {
     // Title text with the ranges to highlight.
     title(entry, query) {
       if (!query.terms.length || !entry.title) return { text: entry.title, ranges: [] };
-      entry._titleMap ||= this.foldMap(entry.title);
-      return { text: entry.title, ranges: this.ranges(entry._titleMap, query.terms) };
+      return { text: entry.title, ranges: this.ranges(this.foldMap(entry.title), query.terms) };
     },
 
     // A line of the note's text for the list: its beginning, or when searching
@@ -239,26 +292,31 @@ var NoteSearch = (() => {
       let body = entry.body;
       if (!body) return { text: "", ranges: [] };
       let flat = text => text.replace(/\n/g, " ");
-      if (!query.terms.length) return { text: flat(body.slice(0, length)), ranges: [] };
-      entry._bodyMap ||= this.foldMap(body);
-      let { folded, map } = entry._bodyMap;
-      let first = -1;
+      if (!query.terms.length) return { text: flat(body.slice(0, boundary(body, length))), ranges: [] };
+      // The first match, found in the search form of the text.
+      let first = -1, longest = 0;
       for (let term of query.terms) {
-        let at = folded.indexOf(term);
-        if (at >= 0 && (first < 0 || at < first)) first = at;
+        longest = Math.max(longest, term.length);
+        let at = entry.haystack.indexOf(term, entry.bodyAt);
+        if (at >= 0 && at + term.length <= entry.bodyEnd && (first < 0 || at < first)) first = at;
       }
       let start = 0;
-      if (first >= 0 && map[first] > 40) {
-        let match = map[first];
-        start = match - 32;
-        // Begin on a word, without stepping past the match itself.
-        let space = body.slice(start, match).search(/\s/);
-        start = space >= 0 ? start + space + 1 : start;
+      if (first >= 0) {
+        let match = unfoldIndex(body, first - entry.bodyAt);
+        if (match > 40) {
+          start = match - 32;
+          // Begin on a word, without stepping past the match itself.
+          let space = body.slice(start, match).search(/\s/);
+          start = boundary(body, space >= 0 ? start + space + 1 : start);
+        }
       }
-      let end = Math.min(body.length, start + length);
+      let end = boundary(body, Math.min(body.length, start + length));
       let prefix = start > 0 ? "… " : "";
-      let ranges = this.ranges(entry._bodyMap, query.terms, start, end)
-        .map(([from, to]) => [from - start + prefix.length, to - start + prefix.length]);
+      // Only the passage is mapped back to its source characters, with enough
+      // of what follows to see a match that the cut interrupts.
+      let passage = this.foldMap(body.slice(start, Math.min(body.length, end + longest * 4 + 8)));
+      let ranges = this.ranges(passage, query.terms, 0, end - start)
+        .map(([from, to]) => [from + prefix.length, to + prefix.length]);
       return { text: prefix + flat(body.slice(start, end)), ranges };
     }
   };
