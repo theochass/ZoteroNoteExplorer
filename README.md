@@ -4,7 +4,7 @@
 
 Un explorateur de notes dans Zotero, à la manière de Notational Velocity et de nvALT : un seul champ pour chercher et pour créer, une liste filtrée à chaque frappe, et l'éditeur de notes de Zotero à côté.
 
-![L'onglet Notes : la recherche « note » réduit la liste à quatre notes, dont une épinglée ; les passages trouvés sont surlignés dans la liste et dans la note ouverte](docs/images/explorer.png)
+![Démonstration animée : la saisie de « carnet » réduit la liste et ouvre la note ; « carnet phare » puis ↓ ouvre une note avec ses liens ; « # » propose les marqueurs et Tab écrit le premier ; un titre inconnu suivi de ↵ crée une note](docs/images/demo.gif)
 
 Les captures de cette page montrent des notes fictives, dans un profil Zotero de test.
 
@@ -17,7 +17,7 @@ Il faut Zotero 10.
 
 L'explorateur s'ouvre ensuite par **Outils → Explorateur de notes**, par le bouton en forme de note à droite de la barre d'onglets, ou par ⇧⌘E (Ctrl+Maj+E sous Windows et Linux).
 
-**Mises à jour.** L'extension indique à Zotero où trouver la dernière version publiée. Cette vérification ne fonctionne que si le dépôt GitHub est public ; tant qu'il est privé, une nouvelle version s'installe à la main, de la même façon.
+**Mises à jour.** L'extension indique à Zotero où trouver la dernière version publiée sur GitHub : Zotero propose ensuite les nouvelles versions de lui-même, comme pour ses autres extensions.
 
 Si une future version de Zotero ne fournit plus ce dont l'explorateur a besoin, l'extension l'annonce par un message au démarrage au lieu de s'ouvrir à moitié.
 
@@ -30,6 +30,8 @@ Tout part du champ en haut :
 - **Chercher** : la liste se réduit à chaque frappe aux notes qui contiennent tous les mots tapés, dans le titre, le texte ou les marqueurs. Les passages trouvés sont surlignés dans la liste et dans la note ouverte.
 - **Ouvrir** : si un titre commence par le texte tapé, cette note est sélectionnée et affichée. ↵ place le curseur dans son texte.
 - **Créer** : si aucune note n'est sélectionnée, ↵ crée une note dont le titre est le texte tapé, et place le curseur dessous.
+
+![L'onglet Notes : la recherche « note » réduit la liste à cinq notes, dont une épinglée ; les passages trouvés sont surlignés dans la liste et dans la note ouverte](docs/images/explorer.png)
 
 La note affichée est modifiable sur place ; c'est l'éditeur habituel de Zotero, avec ses marqueurs et ses connexes, et l'enregistrement est automatique. Une note en cours de modification reste dans la liste même si elle ne correspond plus à la recherche.
 
@@ -91,6 +93,8 @@ Une note créée par ↵ est rangée dans la collection choisie, dans la bibliot
 
 ![La note « Sommaire » ouverte : trois liens entre doubles crochets en bleu, et les mots cherchés surlignés dans le texte](docs/images/explorer-liens.png)
 
+![« Notes qui renvoient ici » pour « Carnet de bord » : deux notes le citent, dont une rattachée à un document](docs/images/explorer-renvois.png)
+
 Les liens et le surlignage ne sont qu'un affichage : rien n'est ajouté au contenu de la note.
 
 ### Raccourcis
@@ -118,6 +122,8 @@ Sous Windows et Linux, Ctrl remplace ⌘.
 
 Au clavier, ⌘+ et ⌘− changent les deux tailles en même temps, de 10 % à chaque appui, quand l'onglet Notes est affiché. ⌘0, ou « Rétablir la taille du texte » dans le menu ⋯, revient à la taille normale.
 
+![Texte agrandi : la liste à 120 % et la note à 150 %](docs/images/explorer-zoom.png)
+
 Ce réglage est propre à l'explorateur : la taille de police des notes choisie dans Zotero ne change pas.
 
 ### Options d'affichage
@@ -134,6 +140,10 @@ La séparation entre la liste et l'éditeur se déplace à la souris.
 ![Liste de titres seuls, extraits masqués, avec deux notes épinglées en tête](docs/images/explorer-titres.png)
 
 ![Disposition « liste en haut »](docs/images/explorer-liste-en-haut.png)
+
+L'explorateur suit le thème clair ou sombre de Zotero.
+
+![L'explorateur en thème sombre](docs/images/explorer-sombre.png)
 
 ### Clic droit sur une note
 
@@ -195,7 +205,6 @@ Seuls les paragraphes de texte simple sont convertis ; ce qui est déjà mis en 
 - Un lien `[[…]]` désigne une note par son titre : renommer la note ne met pas à jour les liens qui la citent.
 - L'export et « Copier en Markdown » ne reprennent ni les images enregistrées dans Zotero ni les marqueurs ; une citation de document est copiée sous forme de texte.
 - Sans marqueur d'épingle indiqué dans les préférences, les épingles ne sont pas synchronisées.
-- La mise à jour automatique ne fonctionne que si le dépôt GitHub est public.
 - Testé avec Zotero 10.0.11 sous macOS, en français et en anglais. Windows, Linux et les autres versions de Zotero n'ont pas été essayés ; Zotero 9 refuse d'installer l'extension.
 - L'extension s'appuie sur des éléments internes de Zotero (onglets, éditeur de notes) qu'une version future peut modifier. La suite de vérifications décrite ci-dessous sert à le détecter.
 

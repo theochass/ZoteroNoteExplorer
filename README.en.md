@@ -4,7 +4,7 @@
 
 A note explorer inside Zotero, in the manner of Notational Velocity and nvALT: one field to search and to create, a list filtered at every keystroke, and Zotero's own note editor beside it.
 
-![The Notes tab: searching for "note" narrows the list to four notes, one of them pinned; the matches are highlighted in the list and in the open note](docs/images/explorer.png)
+![Animated demonstration: typing "carnet" narrows the list and opens the note; "carnet phare" then ↓ opens a note with its links; "#" offers the tags and Tab writes the first one; an unknown title followed by ↵ creates a note](docs/images/demo.gif)
 
 The captures on this page show fictional notes in a test Zotero profile, with Zotero running in French. The interface is in English when Zotero runs in any other language than French.
 
@@ -17,7 +17,7 @@ Zotero 10 is required.
 
 Open the explorer with **Tools → Note Explorer**, with the note-shaped button at the right of the tab bar, or with ⇧⌘E (Ctrl+Shift+E on Windows and Linux).
 
-**Updates.** The plugin tells Zotero where the latest published version is. That check only works while the GitHub repository is public; while it is private, a new version is installed by hand, the same way.
+**Updates.** The plugin tells Zotero where the latest version published on GitHub is: Zotero then offers new versions by itself, as it does for its other plugins.
 
 If a future Zotero no longer provides what the explorer is built on, the plugin says so in a message at startup instead of opening half-working.
 
@@ -30,6 +30,8 @@ Everything starts from the field at the top:
 - **Search**: at every keystroke the list narrows to the notes that hold all the words typed, in their title, text or tags. Matches are highlighted in the list and in the open note.
 - **Open**: if a title starts with the text typed, that note is selected and shown. ↵ puts the caret in its text.
 - **Create**: if no note is selected, ↵ creates a note whose title is the text typed, and puts the caret below it.
+
+![The Notes tab: searching for "note" narrows the list to five notes, one of them pinned; the matches are highlighted in the list and in the open note](docs/images/explorer.png)
 
 The note shown can be edited in place; it is Zotero's usual editor, with its tags and related items, and it saves by itself. A note being edited stays in the list even when it no longer matches the search.
 
@@ -91,6 +93,8 @@ Writing `[[Title of a note]]` in a note makes it a link, shown in blue. ⌘-clic
 
 ![The note "Sommaire" open: three links between double brackets in blue, and the searched words highlighted in the text](docs/images/explorer-liens.png)
 
+!["Notes Linking Here" for "Carnet de bord": two notes mention it, one of them attached to an item](docs/images/explorer-renvois.png)
+
 Links and highlights are display only: nothing is added to the content of the note.
 
 ### Shortcuts
@@ -118,6 +122,8 @@ On Windows and Linux, Ctrl replaces ⌘.
 
 With the keyboard, ⌘+ and ⌘− change both sizes at once, by 10% at each press, while the Notes tab is shown. ⌘0, or "Reset Text Size" in the ⋯ menu, restores the normal size.
 
+![Enlarged text: the list at 120% and the note at 150%](docs/images/explorer-zoom.png)
+
 This setting belongs to the explorer: the note font size chosen in Zotero does not change.
 
 ### Display options
@@ -134,6 +140,10 @@ The divider between the list and the editor can be dragged.
 ![A list of titles only, previews hidden, with two pinned notes at the top](docs/images/explorer-titres.png)
 
 !["List on top" layout](docs/images/explorer-liste-en-haut.png)
+
+The explorer follows Zotero's light or dark theme.
+
+![The explorer in the dark theme](docs/images/explorer-sombre.png)
 
 ### Right click on a note
 
@@ -195,7 +205,6 @@ Only paragraphs of plain text are converted; what is already formatted, citation
 - A `[[…]]` link names a note by its title: renaming the note does not update the links that mention it.
 - Export and "Copy as Markdown" carry neither the images stored in Zotero nor the tags; a citation of an item is copied as text.
 - Without a pin tag named in the preferences, pins are not synced.
-- Automatic updates only work while the GitHub repository is public.
 - Tested with Zotero 10.0.11 on macOS, in French and in English. Windows, Linux and other versions of Zotero have not been tried; Zotero 9 refuses to install the plugin.
 - The plugin relies on internal parts of Zotero (tabs, note editor) that a future version may change. The checks described below are there to detect it.
 
