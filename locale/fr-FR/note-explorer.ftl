@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+znx-prefs-list = Contenu de la liste
+znx-prefs-children =
+    .label = Inclure les notes rattachées aux documents
+znx-prefs-all-libraries =
+    .label = Lister ensemble les notes de toutes les bibliothèques
+znx-prefs-search = Recherche
+znx-prefs-fuzzy =
+    .label = Quand rien ne correspond, chercher les orthographes proches
+znx-prefs-highlight =
+    .label = Surligner les mots cherchés dans la note ouverte
+znx-prefs-pins = Notes épinglées
+znx-prefs-pin-tag = Marqueur qui désigne une note épinglée :
+znx-prefs-pin-tag-help = Laissé vide, les épingles restent sur cet ordinateur. Avec un marqueur, épingler une note lui donne ce marqueur : les épingles suivent alors votre synchronisation.
+znx-prefs-markdown = Markdown
+znx-prefs-images =
+    .label = Convertir aussi ![texte](https://…) en images
+znx-prefs-images-help = Chaque image (JPEG ou PNG) est alors téléchargée depuis son adresse, et une copie est gardée dans la note.
+znx-prefs-keyboard = Clavier
+znx-prefs-shortcut = Lettre qui ouvre l’explorateur, avec Maj et Cmd ou Ctrl :
+znx-prefs-shortcut-help = Zotero se réserve certaines lettres, dont A, C, F, G, I, K, L, N, O, R, S, X, Y et Z : choisissez-en une autre.

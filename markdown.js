@@ -239,6 +239,10 @@ var NoteMarkdown = (() => {
   const EM_UNDERSCORE = new RegExp(`(?<!${WORD})_(?=[^\\s_])(.+?)(?<=[^\\s_])_(?!${WORD})`, "gu");
   const BARE_LINK = /(?<![\p{L}\p{N}_\/@.:=-])https?:\/\/(?:(?!&(?:nbsp|gt|lt|quot);)[^\s<>\uE000\uE001])+/gu;
 
+  // Whether ![text](address) becomes an image. Zotero's editor then fetches the
+  // image and keeps a copy in the note, so this is only done on request.
+  let withImages = false;
+
   // The Markdown of one line turned into tags. Tags that are already there,
   // and whatever is already a link, code or a formula, are set aside untouched.
   function inlineMarkdown(source) {
@@ -252,8 +256,12 @@ var NoteMarkdown = (() => {
       .replace(/(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, (match, ticks, code) => hold("<code>" + code.replace(/^ (.*[^ ].*) $/, "$1") + "</code>"))
       // A backslash before a Markdown character gives the character itself.
       .replace(/\\(&(?:amp|lt|gt);|[\\`*_{}\[\]()#+\-.!|~])/g, (match, character) => hold(character))
-      // Images are left as they are written: a note cannot show a remote one.
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, hold)
+      // An image is left as it is written, unless images were asked for and
+      // its address is one the editor can fetch.
+      .replace(/!\[([^\]]*)\]\(\s*((?:[^\s()]|\([^\s()]*\))*)(?:\s+(?:"[^"]*"|'[^']*'|&quot;.*?&quot;))?\s*\)/g, (match, alt, address) =>
+        hold(withImages && /^https?:\/\/[^\s"<>]+$/i.test(NoteSearch.decode(address))
+          ? `<img alt="${alt.replace(HELD, "").replace(/"/g, "&quot;")}" src="${address.replace(/"/g, "&quot;")}">`
+          : match))
       .replace(/\[((?:[^\[\]]|\[[^\[\]]*\])+)\]\(\s*(&lt;.*?&gt;|(?:[^\s()]|\([^\s()]*\))+)(?:\s+(?:"[^"]*"|'[^']*'|&quot;.*?&quot;))?\s*\)/g, (match, label, address) => {
         address = address.replace(/^&lt;(.*)&gt;$/, "$1");
         if (!SAFE_LINK.test(NoteSearch.decode(address))) return match;
@@ -478,7 +486,9 @@ var NoteMarkdown = (() => {
     // The note with the Markdown of its plain paragraphs turned into headings,
     // lists, emphasis, links, quotations, code and tables. Everything else,
     // what is already formatted included, is copied as it stands.
-    format(html) {
+    // images: also turn ![text](https://…) into an image.
+    format(html, { images = false } = {}) {
+      withImages = !!images;
       html = String(html ?? "");
       // The two characters this module uses as markers must be free.
       if (/[\uE000\uE001]/.test(html)) return { html, changed: false };

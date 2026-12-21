@@ -1,0 +1,40 @@
+// In the open note: the words looked for are marked, [[links]] lead to other notes, nothing is written to the note.
+errors();
+await clear();
+await search("phare eckmuhl");
+x.select(byTitle("Carnet de bord").id, { now: true });
+await until(() => x.root.getAttribute("data-note") === "shown", 8000);
+let frame = x.editor.querySelector("#editor-view");
+let marked = name => {
+  let found = [];
+  frame?.contentWindow?.CSS?.highlights?.get(name)?.forEach(range => found.push(range.toString()));
+  return found;
+};
+await until(() => marked("znx-match").length >= 2, 5000);
+same("the words looked for are marked in the note, whatever their accents", marked("znx-match").sort(), ["Eckmühl", "phare"]);
+check("marking writes nothing to the note", !/znx|<mark/i.test(html(x.selectedID)));
+await clear();
+x.select(byTitle("Sommaire").id, { now: true });
+await until(() => marked("znx-link").length === 2, 8000);
+same("[[links]] are shown as such", marked("znx-link"), ["[[Carnet de bord]]", "[[Note à écrire]]"]);
+x.followLink("Carnet de bord");
+await sleep(200);
+same("following a link opens the note it names", x.store.notes.get(x.selectedID)?.title, "Carnet de bord");
+await clear();
+x.showBacklinks(byTitle("Carnet de bord").id);
+await sleep(100);
+same("the notes that link to a note can be listed", titles(), ["Sommaire"]);
+await clear();
+// The setting applies while Zotero runs.
+Zotero.Prefs.set("noteExplorer.highlight", false);
+await search("phare");
+x.select(byTitle("Carnet de bord").id, { now: true });
+await until(() => x.root.getAttribute("data-note") === "shown", 8000);
+await sleep(600);
+same("marking can be switched off in the preferences", marked("znx-match"), []);
+Zotero.Prefs.set("noteExplorer.highlight", true);
+await until(() => marked("znx-match").length === 1, 5000);
+check("and on again, at once", marked("znx-match").length === 1);
+await clear();
+same("no error was logged", errors(), []);
+return results;

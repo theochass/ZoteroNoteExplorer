@@ -205,3 +205,20 @@ test("markup that is not well formed is read without failing", () => {
   assert.equal(M.format("<p>**un**<b>deux</p>trois</b>").changed, true);
   assert.equal(M.fromNote('<p title="a > b">texte</p>'), "texte");
 });
+
+// ---- Version 0.4 ---------------------------------------------------------------
+
+test("images are only converted on request, and only from the web", () => {
+  let html = "<p>Vue : ![Le \"phare\"](https://example.org/phare.png?a=1&amp;b=2) puis ![x](javascript:alert(1)) et ![fichier](file:///tmp/a.png)</p>";
+  assert.equal(M.format(html).changed, false, "left as written by default");
+  let made = M.format(html, { images: true });
+  assert.equal(made.changed, true);
+  assert.equal(made.html, "<p>Vue : <img alt=\"Le &quot;phare&quot;\" src=\"https://example.org/phare.png?a=1&amp;b=2\"> puis ![x](javascript:alert(1)) et ![fichier](file:///tmp/a.png)</p>");
+  // Copied as Markdown, the image is written as it was.
+  assert.ok(M.fromNote(made.html).includes("![Le \"phare\"](https://example.org/phare.png?a=1&b=2)"));
+  // The request is for one conversion: the next one leaves images alone again.
+  assert.equal(M.format(html).changed, false);
+  // An image inside a link, and one with a title.
+  let linked = M.format("<p>[![logo](https://example.org/l.png \"Titre\")](https://example.org)</p>", { images: true });
+  assert.equal(linked.html, "<p><a href=\"https://example.org\"><img alt=\"logo\" src=\"https://example.org/l.png\"></a></p>");
+});

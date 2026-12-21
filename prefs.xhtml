@@ -1,0 +1,37 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<linkset>
+  <html:link rel="localization" href="note-explorer.ftl"/>
+</linkset>
+<vbox id="znx-prefs">
+  <groupbox>
+    <label><html:h2 data-l10n-id="znx-prefs-list"/></label>
+    <checkbox preference="extensions.zotero.noteExplorer.children" data-l10n-id="znx-prefs-children" native="true"/>
+    <checkbox preference="extensions.zotero.noteExplorer.allLibraries" data-l10n-id="znx-prefs-all-libraries" native="true"/>
+  </groupbox>
+  <groupbox>
+    <label><html:h2 data-l10n-id="znx-prefs-search"/></label>
+    <checkbox preference="extensions.zotero.noteExplorer.fuzzy" data-l10n-id="znx-prefs-fuzzy" native="true"/>
+    <checkbox preference="extensions.zotero.noteExplorer.highlight" data-l10n-id="znx-prefs-highlight" native="true"/>
+  </groupbox>
+  <groupbox>
+    <label><html:h2 data-l10n-id="znx-prefs-pins"/></label>
+    <hbox align="center">
+      <html:label for="znx-prefs-pin-tag" data-l10n-id="znx-prefs-pin-tag"/>
+      <html:input id="znx-prefs-pin-tag" type="text" preference="extensions.zotero.noteExplorer.pinTag"/>
+    </hbox>
+    <description data-l10n-id="znx-prefs-pin-tag-help"/>
+  </groupbox>
+  <groupbox>
+    <label><html:h2 data-l10n-id="znx-prefs-markdown"/></label>
+    <checkbox preference="extensions.zotero.noteExplorer.convertImages" data-l10n-id="znx-prefs-images" native="true"/>
+    <description data-l10n-id="znx-prefs-images-help"/>
+  </groupbox>
+  <groupbox>
+    <label><html:h2 data-l10n-id="znx-prefs-keyboard"/></label>
+    <hbox align="center">
+      <html:label for="znx-prefs-shortcut" data-l10n-id="znx-prefs-shortcut"/>
+      <html:input id="znx-prefs-shortcut" type="text" maxlength="1" size="2" preference="extensions.zotero.noteExplorer.shortcutKey"/>
+    </hbox>
+    <description data-l10n-id="znx-prefs-shortcut-help"/>
+  </groupbox>
+</vbox>

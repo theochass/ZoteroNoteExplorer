@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+znx-prefs-list = What the list shows
+znx-prefs-children =
+    .label = Include the notes attached to documents
+znx-prefs-all-libraries =
+    .label = List the notes of all libraries together
+znx-prefs-search = Search
+znx-prefs-fuzzy =
+    .label = When nothing matches, look for close spellings
+znx-prefs-highlight =
+    .label = Highlight the searched words in the open note
+znx-prefs-pins = Pinned notes
+znx-prefs-pin-tag = Tag that marks a pinned note:
+znx-prefs-pin-tag-help = Left empty, pins stay on this computer. With a tag, pinning a note gives it that tag, so the pins follow your sync.
+znx-prefs-markdown = Markdown
+znx-prefs-images =
+    .label = Also convert ![text](https://…) into images
+znx-prefs-images-help = Each image (JPEG or PNG) is then downloaded from its address and a copy is kept in the note.
+znx-prefs-keyboard = Keyboard
+znx-prefs-shortcut = Letter that opens the explorer, with Shift and Cmd or Ctrl:
+znx-prefs-shortcut-help = Zotero keeps some letters for itself, among them A, C, F, G, I, K, L, N, O, R, S, X, Y and Z: choose another.

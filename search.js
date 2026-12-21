@@ -22,6 +22,12 @@ var NoteSearch = (() => {
   // One piece of the search text: an operator at the start of a word (- leaves
   // out, # asks for a tag, -# leaves a tag out), then a word or a "quoted phrase".
   const TOKEN = new RegExp(`(?:(?<![^\\s])(-#|-|#))?(?:[${QUOTES}]([^${QUOTES}]*)[${QUOTES}]?|([^\\s${QUOTES}]+))`, "gu");
+  // A date filter: > since, < before, = during; a year, a month or a day
+  // (2026, 2026-11, 2026-11-05), or an age counted back from now (7j, 2w).
+  const DATE = /^([<>=])(?:(\d{4})(?:-(\d{1,2})(?:-(\d{1,2}))?)?|(\d{1,4})([jdswmay]))$/i;
+  const DAYS = { j: 1, d: 1, s: 7, w: 7, m: 30, a: 365, y: 365 };
+  // [[Title]], a link to the note of that title.
+  const LINK = /\[\[([^\[\]\n]+)\]\]/g;
   const ENTITY = /&(#[xX][0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g;
   // A tag, whose quoted attribute values may contain ">".
   const TAG = /<[^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>/g;
@@ -126,6 +132,135 @@ var NoteSearch = (() => {
     return text.length;
   }
 
+  function dateFilter(word, now) {
+    let match = DATE.exec(word);
+    if (!match) return null;
+    let sign = match[1];
+    if (match[5]) {
+      // An age has no "during": =7j is ordinary text.
+      if (sign === "=") return null;
+      let limit = now - Number(match[5]) * DAYS[match[6].toLowerCase()] * 86400000;
+      return sign === ">" ? { from: limit } : { to: limit };
+    }
+    let year = Number(match[2]), month = match[3] ? Number(match[3]) : 0, day = match[4] ? Number(match[4]) : 0;
+    if ((match[3] && (month < 1 || month > 12)) || (match[4] && (day < 1 || day > 31))) return null;
+    // Local time, as the dates of the list are shown.
+    let start = new Date(year, month ? month - 1 : 0, day || 1).getTime();
+    let end = day ? new Date(year, month - 1, day + 1).getTime()
+      : month ? new Date(year, month, 1).getTime() : new Date(year + 1, 0, 1).getTime();
+    return sign === ">" ? { from: start } : sign === "<" ? { to: start } : { from: start, to: end };
+  }
+
+  // ---- Near matches ---------------------------------------------------------
+
+  // How many typing mistakes a term of this length may hold. None in a short
+  // word, where one mistake makes another word.
+  function tolerance(term) {
+    let length = term.length;
+    return length < 5 || length > 31 ? 0 : length < 9 ? 1 : 2;
+  }
+
+  const patterns = new Map();
+
+  function pattern(term) {
+    let known = patterns.get(term);
+    if (known) return known;
+    let ascii = new Int32Array(128), others = null;
+    for (let index = 0; index < term.length; index++) {
+      let code = term.charCodeAt(index), bit = 1 << index;
+      if (code < 128) ascii[code] |= bit;
+      else (others ||= new Map()).set(code, (others.get(code) | 0) | bit);
+    }
+    let errors = tolerance(term), swapped = [];
+    // The term with two neighbouring letters exchanged, the commonest slip.
+    for (let index = 1; errors && index + 1 < term.length; index++) {
+      if (term[index] !== term[index + 1]) {
+        swapped.push(term.slice(0, index) + term[index + 1] + term[index] + term.slice(index + 2));
+      }
+    }
+    known = { term, ascii, others, last: 1 << (term.length - 1), errors, swapped };
+    if (patterns.size > 200) patterns.clear();
+    patterns.set(term, known);
+    return known;
+  }
+
+  // End of the first passage of text, from an offset on, that is the term but
+  // for a few letters added, missing or changed; -1 when there is none. The
+  // first letter must be right. (Wu and Manber's bit-parallel search.)
+  function nearEnd(text, { ascii, others, last, errors }, from = 0) {
+    let r0 = 0, r1 = 0, r2 = 0;
+    for (let index = from; index < text.length; index++) {
+      let code = text.charCodeAt(index);
+      let mask = code < 128 ? ascii[code] : others ? others.get(code) | 0 : 0;
+      let p0 = r0, p1 = r1;
+      r0 = ((r0 << 1) | 1) & mask;
+      if (errors > 0) {
+        r1 = (((r1 << 1) | 1) & mask) | p0 | (p0 << 1) | (r0 << 1);
+        if (errors > 1) r2 = (((r2 << 1) | 1) & mask) | p1 | (p1 << 1) | (r1 << 1);
+      }
+      if ((errors > 1 ? r2 : errors ? r1 : r0) & last) return index + 1;
+    }
+    return -1;
+  }
+
+  function distance(a, b) {
+    let row = Array.from({ length: b.length + 1 }, (unused, index) => index);
+    for (let i = 1; i <= a.length; i++) {
+      let diagonal = row[0];
+      row[0] = i;
+      for (let j = 1; j <= b.length; j++) {
+        let above = row[j];
+        row[j] = Math.min(above + 1, row[j - 1] + 1, diagonal + (a[i - 1] === b[j - 1] ? 0 : 1));
+        diagonal = above;
+      }
+    }
+    return row[b.length];
+  }
+
+  // Where the near match that ends at `end` begins.
+  function nearStart(text, { term, errors }, end) {
+    let best = Math.max(0, end - term.length), least = Infinity;
+    for (let start = Math.max(0, end - term.length - errors); start <= end - term.length + errors && start < end; start++) {
+      if (text[start] !== term[0]) continue;
+      let cost = distance(term, text.slice(start, end));
+      if (cost < least) [best, least] = [start, cost];
+    }
+    return best;
+  }
+
+  // Whether the text holds the term, a slip of the fingers allowed.
+  function near(text, term) {
+    if (text.includes(term)) return true;
+    let known = pattern(term);
+    if (!known.errors) return false;
+    for (let variant of known.swapped) if (text.includes(variant)) return true;
+    return nearEnd(text, known) >= 0;
+  }
+
+  // Every place, from an offset on, where the term is found: [start, end) pairs.
+  function occurrences(text, term, from, fuzzy) {
+    let found = [];
+    let exact = value => {
+      for (let at = text.indexOf(value, from); at >= 0; at = text.indexOf(value, at + 1)) found.push([at, at + value.length]);
+    };
+    exact(term);
+    let known = fuzzy ? pattern(term) : null;
+    if (!known?.errors) return found;
+    known.swapped.forEach(exact);
+    for (let end = nearEnd(text, known, from); end >= 0; end = nearEnd(text, known, end)) {
+      // The search stops at the first end that will do; a letter or two
+      // further on the match may be closer, and then covers the whole word.
+      let best = null;
+      for (let stop = end; stop <= Math.min(text.length, end + known.errors); stop++) {
+        let start = nearStart(text, known, stop), cost = distance(known.term, text.slice(start, stop));
+        if (!best || cost < best.cost) best = { start, stop, cost };
+      }
+      found.push([best.start, best.stop]);
+      end = best.stop;
+    }
+    return found;
+  }
+
   // A cut at index would split a surrogate pair: move it after the pair.
   function boundary(text, index) {
     if (index <= 0 || index >= text.length) return Math.max(0, Math.min(text.length, index));
@@ -215,18 +350,22 @@ var NoteSearch = (() => {
     },
 
     // One searchable note. The title is its first line, as in Zotero.
-    entry({ id, key = "", note = "", added = 0, modified = 0, tags = [] }) {
+    // parent is the title of the document a child note belongs to.
+    entry({ id, key = "", note = "", added = 0, modified = 0, tags = [], libraryID = 0, parentID = null, parent = "", collections = [] }) {
       let text = this.htmlToText(note);
       let newline = text.indexOf("\n");
       let title = newline < 0 ? text : text.slice(0, newline);
       let body = newline < 0 ? "" : text.slice(newline + 1);
       let titleFolded = this.fold(title), bodyFolded = this.fold(body);
       return {
-        id, key, title, body, tags, added, modified, titleFolded,
+        id, key, title, body, tags, added, modified, titleFolded, libraryID, parentID, parent, collections,
+        // What a pin is kept under: keys are only unique within a library.
+        pin: libraryID + "/" + key,
         titleKey: this.prefixKey(titleFolded),
         tagKeys: tags.map(tag => this.fold(tag)),
-        // Title, text and tags in search form; the text is haystack[bodyAt, bodyEnd).
-        haystack: titleFolded + "\n" + bodyFolded + (tags.length ? "\n" + this.fold(tags.join("\n")) : ""),
+        // Title, text, tags and parent in search form; the text is haystack[bodyAt, bodyEnd).
+        haystack: titleFolded + "\n" + bodyFolded + (tags.length ? "\n" + this.fold(tags.join("\n")) : "")
+          + (parent ? "\n" + this.fold(parent) : ""),
         bodyAt: titleFolded.length + 1,
         bodyEnd: titleFolded.length + 1 + bodyFolded.length
       };
@@ -234,49 +373,103 @@ var NoteSearch = (() => {
 
     // Words are ANDed; "quoted words" must appear together. A word that begins
     // with - must be absent, #word asks for a tag that contains it, and -#word
-    // for no such tag. A quoted phrase is always taken literally.
-    parseQuery(raw) {
+    // for no such tag. Between two words, | (or OR, OU) accepts either. >date,
+    // <date and =date filter on the date shown in the list. A quoted phrase is
+    // always taken literally.
+    parseQuery(raw, now = Date.now()) {
       let text = String(raw ?? "").normalize("NFC");
-      let terms = [], excluded = [], tags = [], excludedTags = [];
-      let lists = { "": terms, "-": excluded, "#": tags, "-#": excludedTags };
-      let plain = "", at = 0;
+      let groups = [], excluded = [], tags = [], excludedTags = [], dates = [];
+      let lists = { "-": excluded, "#": tags, "-#": excludedTags };
+      let plain = "", at = 0, either = false;
+      // Not part of the title of a note created from this text.
+      let strip = match => {
+        plain += text.slice(at, match.index) + " ";
+        at = match.index + match[0].length;
+      };
+      let term = value => {
+        value = this.fold(value).replace(/\s+/g, " ").trim();
+        if (!value) return;
+        let group = either ? groups[groups.length - 1] : null;
+        if (!group) groups.push([value]);
+        else if (!group.includes(value)) group.push(value);
+        either = false;
+      };
+      let end = text.trimEnd().length;
       for (let match of text.matchAll(TOKEN)) {
-        let operator = match[1] || "";
-        let value = this.fold(match[2] ?? match[3]).replace(/\s+/g, " ").trim();
-        // "-#" is the beginning of a tag being typed, not a word to leave out.
-        if (operator === "-" && value === "#") value = "";
-        if (operator) {
-          plain += text.slice(at, match.index) + " ";
-          at = match.index + match[0].length;
+        let operator = match[1] || "", word = match[3];
+        // A sign alone at the end is a filter being typed: it narrows nothing yet.
+        if (!operator && (word === "#" || word === "-") && match.index + 1 === end) {
+          strip(match);
+          continue;
         }
-        if (value && !lists[operator].includes(value)) lists[operator].push(value);
+        if (operator) {
+          let value = this.fold(match[2] ?? word).replace(/\s+/g, " ").trim();
+          // "-#" is the beginning of a tag being typed, not a word to leave out.
+          if (operator === "-" && value === "#") value = "";
+          strip(match);
+          if (value && !lists[operator].includes(value)) lists[operator].push(value);
+          continue;
+        }
+        if (word === undefined) {
+          term(match[2]);
+          continue;
+        }
+        let date = dateFilter(word, now);
+        if (date) {
+          strip(match);
+          dates.push(date);
+          continue;
+        }
+        for (let piece of word === "OR" || word === "OU" ? ["|"] : word.split(/(\|)/)) {
+          // An "or" with nothing before it joins nothing.
+          if (piece === "|") either = groups.length > 0;
+          else term(piece);
+        }
       }
       // What a note created from this text is called: the text without its filters.
       let title = (at ? plain + text.slice(at) : text).replace(/\s+/g, " ").trim();
       // Longest first: the rarest term rejects a note soonest.
-      terms.sort((a, b) => b.length - a.length);
+      let longest = group => Math.max(...group.map(value => value.length));
+      groups.sort((a, b) => longest(b) - longest(a));
+      let terms = [...new Set(groups.flat())].sort((a, b) => b.length - a.length);
       return {
-        terms, excluded, tags, excludedTags, title,
+        terms, groups, excluded, tags, excludedTags, dates, title,
         key: this.prefixKey(this.fold(title).replace(/\s+/g, " ").trim()),
-        active: !!(terms.length || excluded.length || tags.length || excludedTags.length)
+        active: !!(groups.length || excluded.length || tags.length || excludedTags.length || dates.length)
       };
     },
 
-    // -1: no match. 0: the title is the query. 1: the title starts with it.
-    // 2: every term is in the title. 3: found in the text or tags.
-    tier(entry, query) {
-      if (!query.active) return 0;
-      for (let term of query.terms) if (!entry.haystack.includes(term)) return -1;
-      for (let term of query.excluded) if (entry.haystack.includes(term)) return -1;
-      for (let tag of query.tags) if (!entry.tagKeys.some(name => name.includes(tag))) return -1;
-      for (let tag of query.excludedTags) if (entry.tagKeys.some(name => name.includes(tag))) return -1;
-      if (!query.terms.length) return 3;
-      if (query.key && entry.titleKey.startsWith(query.key)) return entry.titleKey === query.key ? 0 : 1;
-      return query.terms.every(term => entry.titleFolded.includes(term)) ? 2 : 3;
+    // The same query, read with a slip of the fingers allowed in its longer
+    // terms; null when no term is long enough for that.
+    tolerant(query) {
+      return query.terms.some(value => tolerance(value) > 0) ? { ...query, fuzzy: true } : null;
     },
 
-    // The order of the list: by title, or most recent first. pinned is the set
-    // of the keys of the notes that stay at the top whatever the order.
+    // -1: no match. 0: the title is the query. 1: the title starts with it.
+    // 2: every term is in the title. 3: found in the text, the tags or the
+    // parent's title. field: the date that the date filters look at.
+    tier(entry, query, field = "modified") {
+      if (!query.active) return 0;
+      // fuzzy "titles": a slip of the fingers is forgiven in titles only, and
+      // the rest of the text is compared as written, which stays quick.
+      let holds = query.fuzzy === true ? near
+        : query.fuzzy ? (text, value) => text.includes(value) || near(entry.titleFolded, value)
+        : (text, value) => text.includes(value);
+      for (let group of query.groups) if (!group.some(value => holds(entry.haystack, value))) return -1;
+      for (let value of query.excluded) if (entry.haystack.includes(value)) return -1;
+      for (let tag of query.tags) if (!entry.tagKeys.some(name => name.includes(tag))) return -1;
+      for (let tag of query.excludedTags) if (entry.tagKeys.some(name => name.includes(tag))) return -1;
+      for (let date of query.dates) {
+        let time = entry[field];
+        if ((date.from !== undefined && time < date.from) || (date.to !== undefined && time >= date.to)) return -1;
+      }
+      if (!query.groups.length) return 3;
+      if (!query.fuzzy && query.key && entry.titleKey.startsWith(query.key)) return entry.titleKey === query.key ? 0 : 1;
+      return query.groups.every(group => group.some(value => holds(entry.titleFolded, value))) ? 2 : 3;
+    },
+
+    // The order of the list: by title, or most recent first. pinned tells the
+    // notes that stay at the top whatever the order.
     comparator(sort = "modified", collator = null, pinned = null) {
       let compare = collator ? (a, b) => collator.compare(a, b) : (a, b) => (a < b ? -1 : a > b ? 1 : 0);
       // By title, quotation marks and leading punctuation do not count:
@@ -286,7 +479,7 @@ var NoteSearch = (() => {
         : sort === "added"
           ? (a, b) => b.added - a.added
           : (a, b) => b.modified - a.modified;
-      let ranked = pinned ? (a, b) => pinned.has(b.key) - pinned.has(a.key) || order(a, b) : order;
+      let ranked = pinned ? (a, b) => pinned(b) - pinned(a) || order(a, b) : order;
       return (a, b) => ranked(a, b) || a.id - b.id;
     },
 
@@ -315,27 +508,28 @@ var NoteSearch = (() => {
     search(entries, query, { sort = "modified", keepID = null, collator = null, sorted = false, pinned = null } = {}) {
       if (!sorted) entries = Array.from(entries).sort(this.comparator(sort, collator, pinned));
       if (!query.active) return { items: Array.isArray(entries) ? entries : Array.from(entries), best: null };
-      let tiers = [[], [], [], []];
+      let tiers = [[], [], [], []], field = sort === "added" ? "added" : "modified";
       for (let entry of entries) {
-        let tier = this.tier(entry, query);
+        let tier = this.tier(entry, query, field);
         if (tier < 0 && entry.id === keepID) tier = 3;
         if (tier >= 0) tiers[tier].push(entry);
       }
-      let best = query.key ? (tiers[0][0] || tiers[1][0])?.id ?? null : null;
+      let best = query.key && !query.fuzzy ? (tiers[0][0] || tiers[1][0])?.id ?? null : null;
       return { items: tiers[0].concat(tiers[1], tiers[2], tiers[3]), best };
     },
 
     // Ranges [start, end) of text that match a term, between two offsets.
-    ranges(mapped, terms, from = 0, to = Infinity) {
+    // fuzzy: near matches count too.
+    ranges(mapped, terms, from = 0, to = Infinity, fuzzy = false) {
       let { folded, map } = mapped;
       let ranges = [];
       let first = lowerBound(map, from);
       for (let term of terms) {
         if (!term) continue;
-        for (let at = folded.indexOf(term, first); at >= 0; at = folded.indexOf(term, at + 1)) {
+        for (let [at, last] of occurrences(folded, term, first, fuzzy)) {
           let start = map[at];
-          if (start >= to) break;
-          let last = at + term.length, end = map[last];
+          if (start >= to) continue;
+          let end = map[last];
           // The match stops inside a character that folds to several, as "co"
           // does in "cœur": the whole character is part of it.
           if (end === map[last - 1]) {
@@ -351,7 +545,7 @@ var NoteSearch = (() => {
     // Title text with the ranges to highlight.
     title(entry, query) {
       if (!query.terms.length || !entry.title) return { text: entry.title, ranges: [] };
-      return { text: entry.title, ranges: this.ranges(this.foldMap(entry.title), query.terms) };
+      return { text: entry.title, ranges: this.ranges(this.foldMap(entry.title), query.terms, 0, Infinity, !!query.fuzzy) };
     },
 
     // A line of the note's text for the list: its beginning, or when searching
@@ -365,8 +559,11 @@ var NoteSearch = (() => {
       let first = -1, longest = 0;
       for (let term of query.terms) {
         longest = Math.max(longest, term.length);
-        let at = entry.haystack.indexOf(term, entry.bodyAt);
-        if (at >= 0 && at + term.length <= entry.bodyEnd && (first < 0 || at < first)) first = at;
+        let at = entry.haystack.indexOf(term, entry.bodyAt), end = at + term.length;
+        if (at < 0 && query.fuzzy) {
+          [at, end] = occurrences(entry.haystack, term, entry.bodyAt, true).sort((a, b) => a[0] - b[0])[0] || [-1, -1];
+        }
+        if (at >= 0 && end <= entry.bodyEnd && (first < 0 || at < first)) first = at;
       }
       let start = 0;
       if (first >= 0) {
@@ -383,9 +580,78 @@ var NoteSearch = (() => {
       // Only the passage is mapped back to its source characters, with enough
       // of what follows to see a match that the cut interrupts.
       let passage = this.foldMap(body.slice(start, Math.min(body.length, end + longest * 4 + 8)));
-      let ranges = this.ranges(passage, query.terms, 0, end - start)
+      let ranges = this.ranges(passage, query.terms, 0, end - start, !!query.fuzzy)
         .map(([from, to]) => [from + prefix.length, to + prefix.length]);
       return { text: prefix + flat(body.slice(start, end)), ranges };
+    },
+
+    // The #tag being typed where the caret is, in the text of the search field:
+    // where it starts and ends, and what has been typed of it. null elsewhere.
+    tagAt(text, caret) {
+      text = String(text ?? "");
+      for (let match of text.matchAll(TOKEN)) {
+        let start = match.index, end = start + match[0].length;
+        if (caret <= start || caret > end) continue;
+        let operator = match[1] || "", value = match[2] ?? match[3] ?? "";
+        // A lone # is the beginning of a tag: nothing of its name is typed yet.
+        if (!operator && (value === "#" || value === "-#") && match[2] === undefined) [operator, value] = [value, ""];
+        if (operator !== "#" && operator !== "-#") return null;
+        return { start, end, operator, value: this.fold(value).replace(/\s+/g, " ").trim() };
+      }
+      return null;
+    },
+
+    // The tags to offer for what has been typed of one: those that begin with
+    // it, then those that contain it, the most used first. counts: name → uses.
+    suggestTags(counts, value, limit = 6) {
+      let found = [];
+      for (let [name, uses] of counts) {
+        let key = this.fold(name), at = key.indexOf(value);
+        if (at >= 0) found.push({ name, key, uses, rank: at === 0 ? 0 : 1 });
+      }
+      // Nothing to offer once the tag is typed in full.
+      if (found.length === 1 && found[0].key === value) return [];
+      found.sort((a, b) => a.rank - b.rank || b.uses - a.uses || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      return found.slice(0, limit).map(item => item.name);
+    },
+
+    // The search text with the tag at `token` written out in full, and where
+    // the caret goes: after it.
+    completeTag(text, token, name) {
+      let written = token.operator + (/[\s"]/.test(name) ? `"${name.replace(/"/g, "")}"` : name) + " ";
+      let rest = text.slice(token.end).replace(/^\s+/, "");
+      return { text: text.slice(0, token.start) + written + rest, caret: token.start + written.length };
+    },
+
+    // Where the [[links]] of a text are, with the title each one names.
+    links(text) {
+      let found = [];
+      for (let match of String(text ?? "").matchAll(LINK)) {
+        let title = match[1].replace(/\s+/g, " ").trim();
+        if (title) found.push([match.index, match.index + match[0].length, title]);
+      }
+      return found;
+    },
+
+    // Ranges of a text that is made of consecutive parts, as positions inside
+    // the parts: [[part, offset], [part, offset]] for each range, in order.
+    spans(lengths, ranges) {
+      let out = [], part = 0, base = 0;
+      for (let [start, end] of ranges) {
+        while (part < lengths.length - 1 && start >= base + lengths[part]) base += lengths[part++];
+        let last = part, lastBase = base;
+        while (last < lengths.length - 1 && end > lastBase + lengths[last]) lastBase += lengths[last++];
+        out.push([[part, start - base], [last, end - lastBase]]);
+      }
+      return out;
+    },
+
+    // The title inside the [[link]] that covers an offset of a text, or null.
+    linkAt(text, offset) {
+      for (let match of String(text ?? "").matchAll(LINK)) {
+        if (offset >= match.index && offset <= match.index + match[0].length) return match[1].replace(/\s+/g, " ").trim() || null;
+      }
+      return null;
     }
   };
 })();
