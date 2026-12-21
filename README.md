@@ -2,7 +2,9 @@
 
 Un explorateur de notes indépendantes dans Zotero, à la manière de Notational Velocity et de nvALT : un seul champ pour chercher et pour créer, une liste filtrée à chaque frappe, et l'éditeur de notes de Zotero à côté.
 
-![L'onglet Notes : champ de recherche, liste filtrée et éditeur](docs/images/explorer.png)
+![L'onglet Notes : la recherche « note » réduit la liste à trois notes, dont une épinglée, avec les passages trouvés surlignés ; la note sélectionnée est ouverte dans l'éditeur de Zotero](docs/images/explorer.png)
+
+Les captures de cette page montrent des notes fictives, dans un profil Zotero de test.
 
 ## Installation
 
@@ -38,6 +40,8 @@ La note affichée est modifiable sur place ; c'est l'éditeur habituel de Zotero
 | `#"à lire"`, `-"mer calme"` | les guillemets servent aussi pour un marqueur ou une exclusion en plusieurs mots |
 
 Un mot est trouvé même au milieu d'un autre : `lecture` trouve « relecture », et `#lect` trouve le marqueur « relecture ». Les notes dont le titre correspond passent avant celles où seul le texte correspond.
+
+![La recherche « #lecture carnet » ne garde que les deux notes qui portent le marqueur « lecture » et contiennent « carnet »](docs/images/explorer-filtres.png)
 
 Les signes `-` et `#` ne comptent qu'au début d'un mot : `sous-titre` et `C#` se cherchent tels quels. Entre guillemets, tout est pris à la lettre : `"-5 %"` cherche ce texte. Les filtres ne font pas partie du titre d'une note créée par ↵ : `#lecture Marées` crée la note « Marées ».
 
@@ -77,7 +81,7 @@ Le bouton ⋯ à droite du champ propose :
 
 La séparation entre la liste et l'éditeur se déplace à la souris.
 
-![Liste de titres seuls, extraits masqués](docs/images/explorer-titres.png)
+![Liste de titres seuls, extraits masqués, avec deux notes épinglées en tête](docs/images/explorer-titres.png)
 
 ![Disposition « liste en haut »](docs/images/explorer-liste-en-haut.png)
 
@@ -103,6 +107,10 @@ L'éditeur de Zotero n'interprète pas le Markdown : une note tapée avec des `#
 | lignes entre deux ```` ``` ```` | bloc de code |
 | lignes `\| A \| B \|` avec leur ligne `\| --- \| --- \|` | tableau |
 | `---` | ligne de séparation |
+
+| Avant | Après |
+| --- | --- |
+| ![Une note tapée en Markdown : dièses, astérisques, tirets et barres verticales affichés tels quels](docs/images/markdown-avant.png) | ![La même note après conversion : titres, gras, liste à deux niveaux, citation et tableau](docs/images/markdown-apres.png) |
 
 Seuls les paragraphes de texte simple sont convertis ; ce qui est déjà mis en forme, les citations de documents et les formules ne sont pas touchés, et une note sans Markdown reste inchangée. Les images écrites `![…](…)` ne sont pas converties.
 
