@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Note Explorer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Search and write standalone notes from a single field, in the manner of Notational Velocity.",
   "applications": {
     "zotero": {

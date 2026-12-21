@@ -11,6 +11,7 @@ RUNTIME_FILES = (
     "explorer.css",
     "explorer.js",
     "manifest.json",
+    "markdown.js",
     "prefs.js",
     "search.js",
     "store.js",

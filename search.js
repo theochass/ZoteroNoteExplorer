@@ -13,8 +13,31 @@ var NoteSearch = (() => {
     "’": "'", "‘": "'", "ʼ": "'", "‛": "'", "′": "'", "´": "'",
     "“": "\"", "”": "\"", "„": "\"", "‟": "\"", "«": "\"", "»": "\"", "″": "\"",
     "‐": "-", "‑": "-", "‒": "-", "–": "-", "—": "-", "―": "-", "−": "-",
-    "\u00a0": " ", "\u2007": " ", "\u2009": " ", "\u200a": " ", "\u202f": " ", "\u3000": " "
+    "\u00a0": " ", "\u2007": " ", "\u2009": " ", "\u200a": " ", "\u202f": " ", "\u3000": " ",
+    // The final sigma is the same letter: ΟΔΟΣ is οδος.
+    "ς": "σ"
   }));
+  // Every character that stands for a quotation mark in the search field.
+  const QUOTES = "\"" + [...SPECIAL].filter(([, to]) => to === "\"").map(([from]) => from).join("");
+  // One piece of the search text: an operator at the start of a word (- leaves
+  // out, # asks for a tag, -# leaves a tag out), then a word or a "quoted phrase".
+  const TOKEN = new RegExp(`(?:(?<![^\\s])(-#|-|#))?(?:[${QUOTES}]([^${QUOTES}]*)[${QUOTES}]?|([^\\s${QUOTES}]+))`, "gu");
+  const ENTITY = /&(#[xX][0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g;
+  // A tag, whose quoted attribute values may contain ">".
+  const TAG = /<[^>"']*(?:(?:"[^"]*"|'[^']*')[^>"']*)*>/g;
+  // Tags that start or end a line of text, and those that only part two words.
+  const BREAKS = new Set(("br hr p div h1 h2 h3 h4 h5 h6 li ul ol blockquote pre tr table dt dd section article figure "
+    + "figcaption").split(" "));
+  const CELLS = new Set(["td", "th"]);
+
+  function tagName(tag) {
+    let start = tag.charCodeAt(1) === 47 ? 2 : 1, end = start;
+    for (; end < tag.length; end++) {
+      let code = tag.charCodeAt(end) | 32;
+      if (!((code >= 97 && code <= 122) || (code >= 48 && code <= 57))) break;
+    }
+    return tag.slice(start, end).toLowerCase();
+  }
   const foldCache = new Map();
 
   function foldChar(ch) {
@@ -149,17 +172,31 @@ var NoteSearch = (() => {
       return { folded, map };
     },
 
+    // Character references (&amp;, &#233;) turned into the characters they stand for.
+    decode(text) {
+      return String(text ?? "").replace(ENTITY, decodeEntity);
+    },
+
+    // A text cut to a length for display, never through the middle of a character.
+    clip(text, max) {
+      return text.length > max ? text.slice(0, boundary(text, max)) + "…" : text;
+    },
+
     // Plain text of a note: one line per block, single spaces, no markup.
     htmlToText(html) {
       if (!html) return "";
       return String(html)
         .replace(/<(style|script)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
         .replace(/<!--[\s\S]*?-->/g, " ")
-        .replace(/<(?:br|hr)\b[^>]*>/gi, "\n")
-        .replace(/<\/(?:p|div|h[1-6]|li|ul|ol|blockquote|pre|tr|table|dt|dd|section|article|figure|figcaption)\s*>/gi, "\n")
-        .replace(/<\/(?:td|th)\s*>/gi, " ")
+        // A block starts a line as well as ending one: the text of a list
+        // item is not glued to the list nested under it.
+        .replace(TAG, tag => {
+          let name = tagName(tag);
+          return BREAKS.has(name) ? "\n" : CELLS.has(name) ? " " : "";
+        })
+        // What is left of a tag that a stray quotation mark kept from matching.
         .replace(/<[^>]*>/g, "")
-        .replace(/&(#[xX][0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]*);/g, decodeEntity)
+        .replace(ENTITY, decodeEntity)
         .replace(/[^\S\n]+/g, " ")
         .split("\n").map(line => line.trim()).filter(Boolean).join("\n");
     },
@@ -187,6 +224,7 @@ var NoteSearch = (() => {
       return {
         id, key, title, body, tags, added, modified, titleFolded,
         titleKey: this.prefixKey(titleFolded),
+        tagKeys: tags.map(tag => this.fold(tag)),
         // Title, text and tags in search form; the text is haystack[bodyAt, bodyEnd).
         haystack: titleFolded + "\n" + bodyFolded + (tags.length ? "\n" + this.fold(tags.join("\n")) : ""),
         bodyAt: titleFolded.length + 1,
@@ -194,30 +232,52 @@ var NoteSearch = (() => {
       };
     },
 
-    // Words are ANDed; "quoted words" must appear together.
+    // Words are ANDed; "quoted words" must appear together. A word that begins
+    // with - must be absent, #word asks for a tag that contains it, and -#word
+    // for no such tag. A quoted phrase is always taken literally.
     parseQuery(raw) {
-      let folded = this.fold(String(raw ?? "").normalize("NFC")).replace(/\s+/g, " ").trim();
-      let terms = [];
-      for (let match of folded.matchAll(/"([^"]*)"?|([^\s"]+)/g)) {
-        let term = (match[1] ?? match[2]).trim();
-        if (term && !terms.includes(term)) terms.push(term);
+      let text = String(raw ?? "").normalize("NFC");
+      let terms = [], excluded = [], tags = [], excludedTags = [];
+      let lists = { "": terms, "-": excluded, "#": tags, "-#": excludedTags };
+      let plain = "", at = 0;
+      for (let match of text.matchAll(TOKEN)) {
+        let operator = match[1] || "";
+        let value = this.fold(match[2] ?? match[3]).replace(/\s+/g, " ").trim();
+        // "-#" is the beginning of a tag being typed, not a word to leave out.
+        if (operator === "-" && value === "#") value = "";
+        if (operator) {
+          plain += text.slice(at, match.index) + " ";
+          at = match.index + match[0].length;
+        }
+        if (value && !lists[operator].includes(value)) lists[operator].push(value);
       }
+      // What a note created from this text is called: the text without its filters.
+      let title = (at ? plain + text.slice(at) : text).replace(/\s+/g, " ").trim();
       // Longest first: the rarest term rejects a note soonest.
       terms.sort((a, b) => b.length - a.length);
-      return { terms, key: this.prefixKey(folded) };
+      return {
+        terms, excluded, tags, excludedTags, title,
+        key: this.prefixKey(this.fold(title).replace(/\s+/g, " ").trim()),
+        active: !!(terms.length || excluded.length || tags.length || excludedTags.length)
+      };
     },
 
     // -1: no match. 0: the title is the query. 1: the title starts with it.
     // 2: every term is in the title. 3: found in the text or tags.
     tier(entry, query) {
-      if (!query.terms.length) return 0;
+      if (!query.active) return 0;
       for (let term of query.terms) if (!entry.haystack.includes(term)) return -1;
+      for (let term of query.excluded) if (entry.haystack.includes(term)) return -1;
+      for (let tag of query.tags) if (!entry.tagKeys.some(name => name.includes(tag))) return -1;
+      for (let tag of query.excludedTags) if (entry.tagKeys.some(name => name.includes(tag))) return -1;
+      if (!query.terms.length) return 3;
       if (query.key && entry.titleKey.startsWith(query.key)) return entry.titleKey === query.key ? 0 : 1;
       return query.terms.every(term => entry.titleFolded.includes(term)) ? 2 : 3;
     },
 
-    // The order of the list: by title, or most recent first.
-    comparator(sort = "modified", collator = null) {
+    // The order of the list: by title, or most recent first. pinned is the set
+    // of the keys of the notes that stay at the top whatever the order.
+    comparator(sort = "modified", collator = null, pinned = null) {
       let compare = collator ? (a, b) => collator.compare(a, b) : (a, b) => (a < b ? -1 : a > b ? 1 : 0);
       // By title, quotation marks and leading punctuation do not count:
       // « Tout est note » is filed under T.
@@ -226,7 +286,8 @@ var NoteSearch = (() => {
         : sort === "added"
           ? (a, b) => b.added - a.added
           : (a, b) => b.modified - a.modified;
-      return (a, b) => order(a, b) || a.id - b.id;
+      let ranked = pinned ? (a, b) => pinned.has(b.key) - pinned.has(a.key) || order(a, b) : order;
+      return (a, b) => ranked(a, b) || a.id - b.id;
     },
 
     // A sorted list brought up to date without sorting it again: the entries
@@ -248,16 +309,16 @@ var NoteSearch = (() => {
     },
 
     // Matching notes, best title matches first, then in the chosen order.
-    // pinID keeps one note listed even if it stopped matching, so a note does
+    // keepID keeps one note listed even if it stopped matching, so a note does
     // not vanish from the list while it is being edited. sorted: the entries
     // already come in the chosen order, which saves sorting at every keystroke.
-    search(entries, query, { sort = "modified", pinID = null, collator = null, sorted = false } = {}) {
-      if (!sorted) entries = Array.from(entries).sort(this.comparator(sort, collator));
-      if (!query.terms.length) return { items: Array.isArray(entries) ? entries : Array.from(entries), best: null };
+    search(entries, query, { sort = "modified", keepID = null, collator = null, sorted = false, pinned = null } = {}) {
+      if (!sorted) entries = Array.from(entries).sort(this.comparator(sort, collator, pinned));
+      if (!query.active) return { items: Array.isArray(entries) ? entries : Array.from(entries), best: null };
       let tiers = [[], [], [], []];
       for (let entry of entries) {
         let tier = this.tier(entry, query);
-        if (tier < 0 && entry.id === pinID) tier = 3;
+        if (tier < 0 && entry.id === keepID) tier = 3;
         if (tier >= 0) tiers[tier].push(entry);
       }
       let best = query.key ? (tiers[0][0] || tiers[1][0])?.id ?? null : null;
@@ -274,7 +335,14 @@ var NoteSearch = (() => {
         for (let at = folded.indexOf(term, first); at >= 0; at = folded.indexOf(term, at + 1)) {
           let start = map[at];
           if (start >= to) break;
-          ranges.push([Math.max(start, from), Math.min(map[at + term.length], to)]);
+          let last = at + term.length, end = map[last];
+          // The match stops inside a character that folds to several, as "co"
+          // does in "cœur": the whole character is part of it.
+          if (end === map[last - 1]) {
+            while (map[last] === end) last++;
+            end = map[last];
+          }
+          ranges.push([Math.max(start, from), Math.min(end, to)]);
         }
       }
       return mergeRanges(ranges);

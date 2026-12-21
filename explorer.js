@@ -8,6 +8,8 @@ var NoteExplorer = class NoteExplorer {
   static ROW_HEIGHT = { side: 66, stack: 28, line: 28 };
   static MIN_LIST = 180;
   static ZOOM = { min: 60, max: 300 };
+  // How long the editor is given to take the keyboard, in milliseconds.
+  static EDITOR_WAIT = 4000;
 
   static clampZoom(value) {
     value = Number(value);
@@ -50,7 +52,12 @@ var NoteExplorer = class NoteExplorer {
     };
     try { this.collator = new Intl.Collator(Zotero.locale, { numeric: true, sensitivity: "base" }); }
     catch { this.collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" }); }
-    this.compare = NoteSearch.comparator(this.sort, this.collator);
+    // Keys of the notes pinned to the top of the list, in the shown library.
+    this.pinned = new Set();
+    this.compare = NoteSearch.comparator(this.sort, this.collator, this.pinned);
+    // Notes whose Markdown was converted, with their text from before.
+    this.conversions = new Map();
+    this.held = null;
   }
 
   getPref(name) {
@@ -253,7 +260,13 @@ var NoteExplorer = class NoteExplorer {
   onTabClosed(tab) {
     if (this.tab !== tab) return;
     this.teardownTab();
-    if (!this.keepOpenPref) this.setPref("tabOpen", false);
+    if (this.keepOpenPref) return;
+    // Zotero also closes the tabs of a main window that is going away, and the
+    // tab is then to come back with the window. A window on its way out runs no
+    // more timers, so the tab is only forgotten when it alone was closed.
+    this.window.setTimeout(() => {
+      if (!this.dead && !this.tab && !this.window.closed) this.setPref("tabOpen", false);
+    }, 0);
   }
 
   teardownTab() {
@@ -261,6 +274,9 @@ var NoteExplorer = class NoteExplorer {
     this.window.clearTimeout(this.editorTimer);
     this.window.cancelAnimationFrame(this.frame);
     this.frame = 0;
+    this.window.clearTimeout(this.noticeTimer);
+    this.notice = null;
+    this.releaseKeys(false);
     if (this.zoomTimer) this.saveZoom();
     // Zotero removes the tab's content after this returns. The editor can only
     // hand over unsaved text, and shut down cleanly, while its frame is alive.
@@ -270,7 +286,11 @@ var NoteExplorer = class NoteExplorer {
     this.resizeObserver = null;
     this.store?.destroy();
     this.store = null;
+    // The notes themselves are let go of with the tab.
     this.rows.clear();
+    this.results = [];
+    this.positions = new Map();
+    this.ordered = null;
     this.tab = null;
     this.syncActive();
   }
@@ -290,6 +310,8 @@ var NoteExplorer = class NoteExplorer {
     this.results = [];
     this.positions = new Map();
     this.ordered = null;
+    this.pinned = new Set(this.readPins()[libraryID] || []);
+    this.compare = NoteSearch.comparator(this.sort, this.collator, this.pinned);
     this.loadFailed = false;
     this.selectedID = null;
     this.window.clearTimeout(this.editorTimer);
@@ -346,13 +368,21 @@ var NoteExplorer = class NoteExplorer {
     });
     this.optionsMenu.addEventListener("command", event => this.onOptionsCommand(event.target));
     this.rowMenu = this.xul("menupopup", { id: "znx-row-menu" });
-    for (let [action, label] of [["show", "showInLibrary"], ["window", "openInWindow"], [null], ["trash", "trash"]]) {
+    for (let [action, label] of [
+      ["show", "showInLibrary"], ["window", "openInWindow"], [null], ["pin", "pin"], [null],
+      ["copy", "copyMarkdown"], ["convert", "convertMarkdown"], [null], ["trash", "trash"]
+    ]) {
       this.rowMenu.append(action
         ? this.xul("menuitem", { label: this.t(label), "data-action": action })
         : this.xul("menuseparator"));
     }
     this.rowMenu.addEventListener("popupshowing", () => {
-      this.rowMenu.querySelector('[data-action="trash"]').disabled = !this.canEdit();
+      let id = this.selectedID, editable = this.canEdit();
+      let item = action => this.rowMenu.querySelector(`[data-action="${action}"]`);
+      item("trash").disabled = !editable;
+      item("pin").setAttribute("label", this.t(this.isPinned(id) ? "unpin" : "pin"));
+      item("convert").setAttribute("label", this.t(editable && this.canUndoConversion(id) ? "convertUndo" : "convertMarkdown"));
+      item("convert").disabled = !editable;
     });
     this.rowMenu.addEventListener("command", event => this.onRowCommand(event.target.getAttribute("data-action")));
     let popups = this.xul("popupset");
@@ -392,11 +422,11 @@ var NoteExplorer = class NoteExplorer {
 
   // ---- Data -------------------------------------------------------------------
 
-  search(pinID) {
+  search(keepID) {
     let notes = this.store?.loaded ? this.store.notes : null;
     // The notes in list order, kept from one keystroke to the next.
     if (notes && this.ordered?.length !== notes.size) this.ordered = Array.from(notes.values()).sort(this.compare);
-    let { items, best } = NoteSearch.search(notes ? this.ordered : [], this.query, { pinID, sorted: true });
+    let { items, best } = NoteSearch.search(notes ? this.ordered : [], this.query, { keepID, sorted: true });
     this.results = items;
     this.positions = new Map(items.map((entry, index) => [entry.id, index]));
     return best;
@@ -420,7 +450,10 @@ var NoteExplorer = class NoteExplorer {
   }
 
   onStoreChange(change) {
+    // A note that is gone has no conversion left to undo.
+    for (let id of change.removed || []) this.conversions.delete(id);
     if (!this.tab) return;
+    if (change.reset) this.prunePins();
     if (change.reset || !this.ordered) this.ordered = null;
     else {
       let notes = this.store.notes;
@@ -449,7 +482,7 @@ var NoteExplorer = class NoteExplorer {
   setSort(sort) {
     this.sort = sort;
     this.setPref("sort", sort);
-    this.compare = NoteSearch.comparator(sort, this.collator);
+    this.compare = NoteSearch.comparator(sort, this.collator, this.pinned);
     this.ordered = null;
     this.stamp++;
     this.search(this.selectedID);
@@ -486,6 +519,53 @@ var NoteExplorer = class NoteExplorer {
     change();
     this.applyListZoom();
     this.list.scrollTop = Math.max(0, Math.round(position * this.rowHeight - offset));
+  }
+
+  // ---- Pinned notes -----------------------------------------------------------
+
+  // Pins are kept on this computer, by item key: { libraryID: [key, …] }.
+  readPins() {
+    try {
+      let stored = JSON.parse(this.getPref("pins") || "{}");
+      return stored && typeof stored === "object" && !Array.isArray(stored) ? stored : {};
+    }
+    catch {
+      return {};
+    }
+  }
+
+  savePins() {
+    let stored = this.readPins();
+    if (this.pinned.size) stored[this.libraryID] = [...this.pinned];
+    else delete stored[this.libraryID];
+    this.setPref("pins", JSON.stringify(stored));
+  }
+
+  isPinned(id) {
+    let entry = this.store?.notes.get(id);
+    return !!entry && this.pinned.has(entry.key);
+  }
+
+  togglePin(id) {
+    let entry = this.store?.notes.get(id);
+    if (!entry) return;
+    if (!this.pinned.delete(entry.key)) this.pinned.add(entry.key);
+    this.savePins();
+    this.ordered = null;
+    this.stamp++;
+    this.search(this.selectedID);
+    this.paint(id);
+  }
+
+  // Forget the pins of notes that no longer exist. A note in the trash keeps
+  // its pin, for the day it is restored.
+  prunePins() {
+    if (!this.pinned.size) return;
+    let listed = new Set(Array.from(this.store.notes.values(), entry => entry.key));
+    let gone = [...this.pinned].filter(key => !listed.has(key) && !Zotero.Items.getIDFromLibraryAndKey(this.libraryID, key));
+    if (!gone.length) return;
+    for (let key of gone) this.pinned.delete(key);
+    this.savePins();
   }
 
   // ---- Text size --------------------------------------------------------------
@@ -544,6 +624,15 @@ var NoteExplorer = class NoteExplorer {
   resetZoom() {
     this.setZoom("list", 100);
     this.setZoom("note", 100);
+  }
+
+  // One step from the keyboard: both sizes together, each from where it is.
+  stepZoom(direction) {
+    for (let region of ["list", "note"]) {
+      let before = this.zoomExact[region], value = direction > 0 ? before * 1.1 : before / 1.1;
+      if ((before - 100) * (value - 100) < 0) value = 100;
+      this.setZoom(region, value);
+    }
   }
 
   saveZoom() {
@@ -668,9 +757,12 @@ var NoteExplorer = class NoteExplorer {
   createRow(id) {
     let row = this.el("div", { class: "znx-row", role: "option", "data-id": id });
     row._title = this.el("span", { class: "znx-title" });
+    row._pin = this.icon("pin");
+    row._pin.classList.add("znx-pin");
+    row._pin.hidden = true;
     row._date = this.el("span", { class: "znx-date" });
     row._excerpt = this.el("span", { class: "znx-excerpt" });
-    row.append(row._title, row._date, row._excerpt);
+    row.append(this.el("span", { class: "znx-head" }, [row._pin, row._title]), row._date, row._excerpt);
     return row;
   }
 
@@ -684,6 +776,12 @@ var NoteExplorer = class NoteExplorer {
     }
     else if (row._excerpt.firstChild) row._excerpt.textContent = "";
     row._date.textContent = this.formatDate(this.sort === "added" ? entry.added : entry.modified);
+    let pinned = this.pinned.has(entry.key);
+    if (row._pinned !== pinned) {
+      row._pinned = pinned;
+      row._pin.hidden = !pinned;
+      row.classList.toggle("znx-pinned", pinned);
+    }
     row._entry = entry;
     row._stamp = this.stamp;
   }
@@ -723,22 +821,23 @@ var NoteExplorer = class NoteExplorer {
     let loaded = !!this.store?.loaded;
     let total = loaded ? this.store.notes.size : 0, shown = this.results.length;
     let number = value => value.toLocaleString(Zotero.locale || undefined);
-    this.count.textContent = !loaded
+    this.count.textContent = this.notice ?? (!loaded
       ? this.t(this.loadFailed ? "loadError" : "loading")
-      : this.query.terms.length
+      : this.query.active
         ? this.t("countFiltered", { m: number(shown), n: number(total) })
-        : total === 1 ? this.t("countOne") : this.t("count", { n: number(total) });
+        : total === 1 ? this.t("countOne") : this.t("count", { n: number(total) }));
     this.clearButton.hidden = !this.queryText;
-    let title = this.queryText.trim();
+    // A new note is named after the text typed, less its #tag and -word filters.
+    let title = this.query.title;
     let creatable = loaded && !!title && this.selectedID == null && this.canEdit();
     this.hint.hidden = !creatable;
     if (this.selectedID != null) return;
-    if (!title) {
+    if (!this.query.active) {
       this.emptyTitle.textContent = this.t("idleTitle");
       this.emptyText.textContent = this.t("idleText");
     }
     else if (creatable) {
-      this.emptyTitle.textContent = this.t("createTitle", { q: title.length > 80 ? title.slice(0, 80) + "…" : title });
+      this.emptyTitle.textContent = this.t("createTitle", { q: NoteSearch.clip(title, 80) });
       this.emptyText.textContent = this.t("createText")
         + (shown ? "\n" + (shown === 1 ? this.t("browseOne") : this.t("browseText", { n: number(shown) })) : "");
     }
@@ -790,6 +889,9 @@ var NoteExplorer = class NoteExplorer {
     }
     try {
       let item = await Zotero.Items.getAsync(id);
+      // Zotero reads the items of a library when the library is first shown;
+      // until then a note has no text to give the editor.
+      if (item) await Zotero.Items.loadDataTypes([item]);
       if (this.dead || !this.tab || token !== this.editorToken || !item) return;
       this.editor.mode = item.isEditable() ? "edit" : "view";
       this.editor.viewMode = "library";
@@ -821,15 +923,65 @@ var NoteExplorer = class NoteExplorer {
     else this.focusSearch();
   }
 
+  // Whether the editor is showing this note, still the selected one.
+  showing(id) {
+    return !this.dead && !!this.tab && this.selectedID === id
+      && this.root.getAttribute("data-note") === "shown" && this.editor.item?.id === id;
+  }
+
   async focusEditor({ end = false } = {}) {
-    if (this.selectedID == null || !this.tab) return;
+    let id = this.selectedID;
+    if (id == null || !this.tab) return;
     this.window.clearTimeout(this.editorTimer);
-    await this.showSelected();
-    if (this.dead || !this.tab || this.root.getAttribute("data-note") !== "shown") return;
-    this.lastFocus = "editor";
+    this.holdKeys();
     try {
-      await this.editor.focus();
+      await this.showSelected();
+      if (!this.showing(id)) return;
+      this.lastFocus = "editor";
+      await this.within(this.editor.focus(), NoteExplorer.EDITOR_WAIT);
+      if (!this.showing(id)) {
+        // Another note was chosen meanwhile: the keyboard does not stay in this one.
+        if (this.tab && this.editorFocused()) this.focusSearch();
+        return;
+      }
       if (end) await this.caretToEnd();
+      this.releaseKeys(true);
+    }
+    catch (error) {
+      Zotero.logError(error);
+    }
+    finally {
+      this.releaseKeys(false);
+    }
+  }
+
+  // A promise that must settle within a delay: an editor that is replaced
+  // while it starts never answers.
+  within(promise, delay) {
+    let timer;
+    let late = new Promise((resolve, reject) => {
+      timer = this.window.setTimeout(() => reject(new Error("Note Explorer: the note editor did not answer")), delay);
+    });
+    return Promise.race([promise, late]).finally(() => this.window.clearTimeout(timer));
+  }
+
+  // Between Enter and the moment the editor takes the keyboard, what is typed
+  // is meant for the note: it is kept, then handed to the editor.
+  holdKeys() {
+    if (this.held) return;
+    this.held = [];
+    // Whatever becomes of the editor, the keyboard is given back.
+    this.heldTimer = this.window.setTimeout(() => this.releaseKeys(false), 6000);
+  }
+
+  releaseKeys(deliver) {
+    let held = this.held;
+    if (!held) return;
+    this.held = null;
+    this.window.clearTimeout(this.heldTimer);
+    if (!deliver || !held.length) return;
+    try {
+      this.editor.querySelector("#editor-view")?.contentDocument?.execCommand("insertText", false, held.join(""));
     }
     catch (error) {
       Zotero.logError(error);
@@ -847,9 +999,12 @@ var NoteExplorer = class NoteExplorer {
     for (let attempt = 0; attempt < 40 && this.tab; attempt++) {
       let content = frame?.contentDocument?.querySelector(".ProseMirror");
       if (content && frame.contentDocument.activeElement === content) {
-        let selection = frame.contentWindow.getSelection();
-        selection.selectAllChildren(content);
-        selection.collapseToEnd();
+        // Inside the last block, not after it: text put after it would open a
+        // paragraph of its own under the empty one.
+        let last = content.lastElementChild || content;
+        frame.contentWindow.getSelection().collapse(last, last.textContent ? last.childNodes.length : 0);
+        // The editor takes note of the caret a moment later.
+        await pause(30);
         return;
       }
       await pause(25);
@@ -860,7 +1015,7 @@ var NoteExplorer = class NoteExplorer {
   // one titled with the search text when no note is selected.
   activate() {
     if (this.selectedID != null) return this.focusEditor();
-    let title = this.queryText.trim();
+    let title = this.query.title;
     if (title && this.store?.loaded && this.canEdit()) return this.createNote(title);
     return undefined;
   }
@@ -868,6 +1023,7 @@ var NoteExplorer = class NoteExplorer {
   async createNote(title) {
     if (this.creating) return;
     this.creating = true;
+    this.holdKeys();
     try {
       let escaped = title.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
       let item = new Zotero.Item("note");
@@ -884,14 +1040,14 @@ var NoteExplorer = class NoteExplorer {
     }
     finally {
       this.creating = false;
+      this.releaseKeys(false);
     }
   }
 
   async trashSelected() {
     let id = this.selectedID;
     if (id == null || !this.canEdit()) return;
-    let title = this.store.notes.get(id)?.title || this.t("untitled");
-    if (title.length > 80) title = title.slice(0, 80) + "…";
+    let title = NoteSearch.clip(this.store.notes.get(id)?.title || this.t("untitled"), 80);
     if (!this.confirm(this.t("trashTitle"), this.t("trashText", { title }))) return;
     try { await Zotero.Items.trashTx([id]); }
     catch (error) { Zotero.logError(error); }
@@ -899,6 +1055,93 @@ var NoteExplorer = class NoteExplorer {
 
   confirm(title, text) {
     return Services.prompt.confirm(this.window, title, text);
+  }
+
+  // ---- Markdown ---------------------------------------------------------------
+
+  // A note and what it says now: text the editor has not saved yet counts.
+  async noteNow(id) {
+    let item = await Zotero.Items.getAsync(id);
+    if (!item) return null;
+    await Zotero.Items.loadDataTypes([item]);
+    return { item, html: this.unsaved(id) ?? item.getNote() };
+  }
+
+  unsaved(id) {
+    if (!this.tab || this.editor.item?.id !== id) return null;
+    try {
+      let view = this.editor.querySelector("#editor-view")?.contentWindow;
+      let data = (view?.wrappedJSObject ?? view)?.getDataSync?.(true);
+      return typeof data?.html === "string" ? data.html : null;
+    }
+    catch (error) {
+      Zotero.logError(error);
+      return null;
+    }
+  }
+
+  async copyMarkdown(id) {
+    let note = await this.noteNow(id);
+    if (!note) return;
+    Zotero.Utilities.Internal.copyTextToClipboard(NoteMarkdown.fromNote(note.html));
+    this.flash(this.t("copied"));
+  }
+
+  // Turn the Markdown typed in a note into formatted text. The text from
+  // before is kept while Zotero runs, for "Undo Markdown Conversion".
+  async convertMarkdown(id) {
+    if (!this.canEdit()) return;
+    let note = await this.noteNow(id);
+    if (!note) return;
+    let done = null;
+    await Zotero.DB.executeTransaction(async () => {
+      // Read once more inside the transaction, where no other save can slip in.
+      let before = this.unsaved(id) ?? note.item.getNote();
+      let { html, changed } = NoteMarkdown.format(before);
+      if (!changed) return;
+      note.item.setNote(html);
+      await note.item.save();
+      done = { before, text: NoteSearch.htmlToText(html) };
+    });
+    if (done) this.conversions.set(id, done);
+    this.flash(this.t(done ? "converted" : "convertNone"));
+  }
+
+  // The conversion can be undone for as long as the note reads as it left it.
+  canUndoConversion(id) {
+    let done = this.conversions.get(id);
+    if (!done) return false;
+    try {
+      let item = Zotero.Items.get(id);
+      return !!item && NoteSearch.htmlToText(this.unsaved(id) ?? item.getNote()) === done.text;
+    }
+    catch {
+      return false;
+    }
+  }
+
+  async undoConversion(id) {
+    if (!this.canEdit() || !this.canUndoConversion(id)) return;
+    let { before } = this.conversions.get(id);
+    let item = Zotero.Items.get(id);
+    await Zotero.DB.executeTransaction(async () => {
+      item.setNote(before);
+      await item.save();
+    });
+    this.conversions.delete(id);
+    this.flash(this.t("convertUndone"));
+  }
+
+  // A short message in the place of the note count.
+  flash(text) {
+    if (!this.tab) return;
+    this.notice = text;
+    this.window.clearTimeout(this.noticeTimer);
+    this.noticeTimer = this.window.setTimeout(() => {
+      this.notice = null;
+      if (this.tab) this.updateChrome();
+    }, 3500);
+    this.updateChrome();
   }
 
   // ---- Events -----------------------------------------------------------------
@@ -953,9 +1196,32 @@ var NoteExplorer = class NoteExplorer {
   }
 
   onRootKeyCapture(event) {
+    if (this.held && !event.isComposing && !event.ctrlKey && !event.metaKey && !event.altKey
+      && (event.key.length === 1 || event.key === "Backspace" || event.key === "Enter")) {
+      // Typed ahead of the editor: kept for the note. Shortcuts and the keys
+      // that move about act as usual, below and in their own handlers.
+      if (event.key.length === 1) this.held.push(event.key);
+      else if (event.key === "Backspace") this.held.pop();
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     let accel = Zotero.isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-    if (!accel || event.shiftKey || event.altKey) return;
-    let key = event.key.toLowerCase();
+    if (!accel || event.altKey) return;
+    let key = event.key.toLowerCase(), code = event.code;
+    // Cmd/Ctrl with + or −, and with 0: the text size, as in a browser. The
+    // digit is tested by its key as well, for the keyboards that shift it.
+    let step = key === "+" || key === "=" || code === "NumpadAdd" ? 1
+      : key === "-" || key === "_" || code === "NumpadSubtract" ? -1
+        : key === "0" || code === "Digit0" || code === "Numpad0" ? 0 : null;
+    if (step !== null) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (step) this.stepZoom(step);
+      else this.resetZoom();
+      return;
+    }
+    if (event.shiftKey) return;
     // Cmd/Ctrl-L goes to the search field from anywhere, as in Notational
     // Velocity; Cmd/Ctrl-F does too, except in the editor, which has its own find.
     if (key === "l" || (key === "f" && !this.editorFocused())) {
@@ -1003,6 +1269,9 @@ var NoteExplorer = class NoteExplorer {
         await this.window.ZoteroPane.selectItems([id]);
       }
       else if (action === "window") await Zotero.Notes.open(id, null, { openInWindow: true });
+      else if (action === "pin") this.togglePin(id);
+      else if (action === "copy") await this.copyMarkdown(id);
+      else if (action === "convert") await (this.canUndoConversion(id) ? this.undoConversion(id) : this.convertMarkdown(id));
       else if (action === "trash") await this.trashSelected();
     }
     catch (error) {

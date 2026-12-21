@@ -201,7 +201,28 @@
   font-size: calc(13px * var(--znx-zoom));
 }
 
+/* The title, after the pin of a pinned note. */
+.znx-head {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: calc(5px * var(--znx-zoom));
+}
+
+.znx-pin {
+  width: calc(12px * var(--znx-zoom));
+  height: calc(12px * var(--znx-zoom));
+  fill: currentColor;
+  opacity: .6;
+}
+
+.znx-pin[hidden] {
+  display: none;
+}
+
 .znx-title {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   font-weight: 600;
   line-height: calc(18px * var(--znx-zoom));
@@ -257,7 +278,7 @@
   align-items: center;
 }
 
-#znx-root[data-layout="stack"][data-previews="true"] .znx-title { grid-area: 1 / 1; }
+#znx-root[data-layout="stack"][data-previews="true"] .znx-head { grid-area: 1 / 1; }
 #znx-root[data-layout="stack"][data-previews="true"] .znx-date { grid-area: 1 / 3; }
 #znx-root[data-layout="stack"][data-previews="true"] .znx-excerpt {
   grid-area: 1 / 2;

@@ -174,8 +174,8 @@ test("titles and excerpts are inserted as text, never parsed as markup", async (
   let row = rows(explorer)[0];
   assert.equal(row.querySelector(".znx-title").textContent, "a <img src=x onerror=alert(1)> b");
   assert.equal(row.querySelector(".znx-excerpt").textContent, "<b>gras</b>");
-  assert.deepEqual(row.querySelectorAll("img"), []);
-  assert.deepEqual(row.querySelectorAll("b"), []);
+  assert.equal(row.querySelectorAll("img").filter(image => !image.classList.contains("znx-pin")).length, 0);
+  assert.equal(row.querySelectorAll("b").length, 0);
   assert.equal(fs.readFileSync(path.join(ROOT, "explorer.js"), "utf8").includes("innerHTML"), false);
 });
 
@@ -199,7 +199,7 @@ test("Enter creates a note titled with the search text when none is selected", a
   assert.equal(explorer.hint.hidden, true);
   assert.equal(Zotero.errors.length, 0);
   await sleep(80);
-  assert.deepEqual(explorer.editor.frame.caret, ["all", "end"], "the caret goes under the new title");
+  assert.deepEqual(explorer.editor.frame.caret, [["last block", 0]], "the caret goes into the empty paragraph under the new title");
 });
 
 test("Enter edits the selected note; Escape comes back to the field, then clears it", async () => {
@@ -729,7 +729,7 @@ test("the list order is kept up to date through any sequence of changes", async 
     let { explorer, Zotero, scope } = await opened({ notes: Array.from({ length: 40 }, note), prefs: { sort } });
     let check = label => {
       let expected = scope.NoteSearch.search(explorer.store.list(), explorer.query, {
-        sort, collator: explorer.collator, pinID: explorer.selectedID
+        sort, collator: explorer.collator, keepID: explorer.selectedID
       });
       assert.deepEqual(plain(explorer.results.map(entry => entry.id)), plain(expected.items.map(entry => entry.id)), `${sort}, ${label}`);
       assert.equal(explorer.ordered.length, explorer.store.notes.size);
@@ -822,6 +822,9 @@ test("closing the tab releases the editor and the store, and is remembered", asy
   assert.equal(explorer.tab, null);
   assert.equal(explorer.store, null);
   assert.equal(Zotero.Notifier.count, 1, "only the tab observer is left");
+  assert.equal(explorer.results.length + explorer.positions.size, 0, "the notes are let go of");
+  assert.equal(explorer.ordered, null);
+  await sleep(5);
   assert.equal(Zotero.Prefs.get("noteExplorer.tabOpen"), false);
   assert.equal(document.documentElement.hasAttribute("znx-active"), false);
   await sleep(130);
@@ -923,7 +926,7 @@ function bootstrap() {
       loadSubScript(url, target) {
         let context = vm.createContext({ Zotero, Services, console });
         vm.runInContext(fs.readFileSync(path.join(ROOT, url.replace("root/", "")), "utf8"), context);
-        for (let name of ["NoteExplorerStrings", "NoteSearch", "NoteStore", "NoteExplorer"]) {
+        for (let name of ["NoteExplorerStrings", "NoteSearch", "NoteMarkdown", "NoteStore", "NoteExplorer"]) {
           if (context[name]) target[name] = context[name];
         }
         // The scripts refer to one another through the shared scope.
@@ -993,4 +996,360 @@ test("the package holds every file the plugin loads", () => {
   let rules = fs.readFileSync(path.join(ROOT, "explorer.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   assert.equal(rules.includes("chrome://"), false,
     "a stylesheet in the package may not link to chrome:// images");
+});
+
+// ---- Version 0.3 ---------------------------------------------------------------
+
+const press = (target, name, init) => {
+  let event = key(name, init);
+  target.dispatchEvent(event);
+  return event;
+};
+const menu = (explorer, row) => {
+  row.dispatchEvent({ type: "contextmenu", screenX: 1, screenY: 1 });
+  return action => explorer.rowMenu.querySelector(`[data-action="${action}"]`);
+};
+const command = async item => {
+  item.dispatchEvent({ type: "command" });
+  await sleep(10);
+};
+const rowOf = (explorer, title) => rows(explorer).find(row => row.querySelector(".znx-title").textContent === title);
+
+test("a note of a library that Zotero has not read yet opens all the same", async () => {
+  let { explorer, Zotero } = await opened({ notes: NOTES });
+  Zotero.unloadedLibraries.add(1);
+  type(explorer, "carnet");
+  await sleep(130);
+  assert.equal(explorer.root.getAttribute("data-note"), "shown");
+  assert.equal(explorer.editor.item.id, explorer.selectedID);
+  assert.equal(Zotero.errors.length, 0);
+});
+
+test("what is typed right after Enter goes to the new note, not to the search field", async () => {
+  let { explorer, Zotero, document } = await opened({ notes: NOTES });
+  explorer.editor.focusDelay = 30;
+  type(explorer, "Idée neuve");
+  press(explorer.input, "Enter");
+  // Before the note exists, then while the editor is taking the keyboard.
+  for (let name of ["B", "o", "n", "x", "Backspace", " "]) assert.equal(press(explorer.input, name).defaultPrevented, true);
+  assert.equal(press(explorer.input, "Enter").defaultPrevented, true, "a second Enter is swallowed");
+  await sleep(20);
+  for (let name of ["m", "o", "t"]) assert.equal(press(explorer.editor.frame, name).defaultPrevented, true);
+  await sleep(250);
+  assert.equal(explorer.queryText, "Idée neuve", "the search text is as it was");
+  assert.equal([...Zotero.rows.values()].filter(row => row.note.includes("Idée neuve")).length, 1);
+  assert.deepEqual(explorer.editor.frame.caret, [["last block", 0]], "the caret is under the title first");
+  assert.deepEqual(plain(explorer.editor.frame.inserted), [["insertText", "Bon mot"]]);
+  assert.equal(document.activeElement, explorer.editor);
+  assert.equal(explorer.held, null);
+  assert.equal(press(explorer.editor.frame, "a").defaultPrevented, undefined, "afterwards the keys are the editor's again");
+  assert.equal(Zotero.errors.length, 0);
+});
+
+test("typing ahead also reaches a note that already exists; moving away drops it", async () => {
+  let { explorer, document } = await opened({ notes: NOTES });
+  type(explorer, "carnet");
+  await sleep(130);
+  explorer.editor.focusDelay = 30;
+  press(explorer.input, "Enter");
+  press(explorer.input, "a");
+  assert.equal(press(explorer.input, "l", { metaKey: true }).defaultPrevented, true, "shortcuts still act");
+  await sleep(80);
+  assert.deepEqual(plain(explorer.editor.frame.inserted), [["insertText", "a"]]);
+  assert.equal(document.activeElement, explorer.editor);
+
+  // Enter, then another note is chosen before the editor has the keyboard.
+  explorer.focusSearch();
+  explorer.editor.frame.inserted.length = 0;
+  let first = explorer.selectedID;
+  press(explorer.input, "Enter");
+  press(explorer.input, "z");
+  press(explorer.input, "ArrowDown");
+  assert.notEqual(explorer.selectedID, first);
+  await sleep(180);
+  assert.deepEqual(plain(explorer.editor.frame.inserted), []);
+  assert.equal(document.activeElement, explorer.input, "the keyboard did not stay in the other note");
+  assert.equal(explorer.held, null);
+});
+
+test("an editor that never answers does not block the creation of notes", async () => {
+  let { explorer, Zotero, scope } = await opened({ notes: NOTES });
+  scope.NoteExplorer.EDITOR_WAIT = 40;
+  explorer.editor.stuck = true;
+  type(explorer, "Première");
+  press(explorer.input, "Enter");
+  press(explorer.input, "x");
+  await sleep(150);
+  assert.equal(explorer.creating, false);
+  assert.equal(explorer.held, null);
+  assert.equal(Zotero.errors.length, 1);
+  assert.match(String(Zotero.errors[0]), /did not answer/);
+  explorer.editor.stuck = false;
+  type(explorer, "Seconde");
+  press(explorer.input, "Enter");
+  await sleep(150);
+  assert.equal([...Zotero.rows.values()].filter(row => /Première|Seconde/.test(row.note)).length, 2);
+  assert.equal(press(explorer.input, "y").defaultPrevented, undefined);
+});
+
+test("Cmd with + − and 0 changes both text sizes from the keyboard", async () => {
+  let { explorer, Zotero } = await opened({ notes: NOTES });
+  let zoom = () => ({ ...explorer.zoom });
+  assert.equal(press(explorer.input, "=", { metaKey: true }).defaultPrevented, true);
+  assert.deepEqual(zoom(), { list: 110, note: 110 });
+  press(explorer.list, "+", { metaKey: true, shiftKey: true });
+  assert.deepEqual(zoom(), { list: 121, note: 121 });
+  assert.equal(explorer.root.style["--znx-zoom"], "1.21");
+  assert.equal(explorer.editor.frame.browsingContext.textZoom, 1.21);
+  // From inside the note too, where the keys arrive through the editor's frame.
+  press(explorer.editor.frame, "-", { metaKey: true });
+  assert.deepEqual(zoom(), { list: 110, note: 110 });
+  press(explorer.input, "-", { metaKey: true });
+  press(explorer.input, "-", { metaKey: true });
+  assert.deepEqual(zoom(), { list: 91, note: 91 }, "back through the normal size, then below it");
+  // Each size moves from where it is: the wheel set them apart.
+  explorer.setZoom("note", 150);
+  press(explorer.input, "=", { metaKey: true });
+  assert.deepEqual(zoom(), { list: 100, note: 165 });
+  // On a keyboard where the digits are shifted, the key of the zero does it.
+  assert.equal(press(explorer.input, "à", { metaKey: true, code: "Digit0" }).defaultPrevented, true);
+  assert.deepEqual(zoom(), { list: 100, note: 100 });
+  press(explorer.input, "=", { metaKey: true });
+  press(explorer.input, "0", { metaKey: true });
+  assert.deepEqual(zoom(), { list: 100, note: 100 });
+  // Without the command key these are characters; Ctrl is not the Mac's command key.
+  assert.equal(press(explorer.input, "=").defaultPrevented, undefined);
+  assert.equal(press(explorer.input, "=", { ctrlKey: true }).defaultPrevented, undefined);
+  assert.equal(press(explorer.input, "=", { metaKey: true, altKey: true }).defaultPrevented, undefined);
+  assert.deepEqual(zoom(), { list: 100, note: 100 });
+  press(explorer.input, "=", { metaKey: true });
+  await sleep(450);
+  assert.equal(Zotero.Prefs.get("noteExplorer.listZoom"), 110);
+  assert.equal(Zotero.Prefs.get("noteExplorer.noteZoom"), 110);
+});
+
+test("a pinned note stays at the top, whatever the order, and is remembered", async () => {
+  let { explorer, Zotero, tabs, ids } = await opened({ notes: NOTES });
+  assert.deepEqual(titles(explorer), ["Liste de courses", "L’œuvre et son double", "Bibliographie à compléter", "Carnet de bord"]);
+  let item = menu(explorer, rowOf(explorer, "Carnet de bord"));
+  assert.equal(item("pin").getAttribute("label"), "Épingler en tête de liste");
+  await command(item("pin"));
+  assert.deepEqual(titles(explorer), ["Carnet de bord", "Liste de courses", "L’œuvre et son double", "Bibliographie à compléter"]);
+  assert.equal(Zotero.Prefs.get("noteExplorer.pins"), JSON.stringify({ 1: ["KEY" + ids[0]] }));
+  let row = rowOf(explorer, "Carnet de bord");
+  assert.equal(row.classList.contains("znx-pinned"), true);
+  assert.equal(row.querySelector(".znx-pin").hidden, false);
+  assert.equal(rowOf(explorer, "Liste de courses").querySelector(".znx-pin").hidden, true);
+  assert.equal(menu(explorer, row)("pin").getAttribute("label"), "Ne plus épingler");
+
+  explorer.setSort("title");
+  assert.deepEqual(titles(explorer), ["Carnet de bord", "Bibliographie à compléter", "L’œuvre et son double", "Liste de courses"]);
+  explorer.setSort("modified");
+  // A note that changes takes its place under the pinned one.
+  Zotero.editNote(ids[1], { modified: "2030-01-01 00:00:00" });
+  await sleep(10);
+  assert.deepEqual(titles(explorer).slice(0, 2), ["Carnet de bord", "Bibliographie à compléter"]);
+  // Searching ranks titles first; the pin only orders notes of the same rank.
+  type(explorer, "carnet");
+  assert.deepEqual(titles(explorer), ["Carnet de bord", "Bibliographie à compléter", "Liste de courses"]);
+  type(explorer, "liste");
+  assert.deepEqual(titles(explorer), ["Liste de courses"]);
+  type(explorer, "");
+
+  tabs.close(explorer.tab.id);
+  explorer.open();
+  explorer.list.clientHeight = 600;
+  await sleep(10);
+  assert.equal(titles(explorer)[0], "Carnet de bord", "the pin is read back with the library");
+  assert.equal(rowOf(explorer, "Carnet de bord").classList.contains("znx-pinned"), true);
+
+  await command(menu(explorer, rowOf(explorer, "Carnet de bord"))("pin"));
+  assert.equal(titles(explorer)[0], "Bibliographie à compléter");
+  assert.equal(Zotero.Prefs.get("noteExplorer.pins"), "{}");
+  assert.equal(rowOf(explorer, "Carnet de bord").classList.contains("znx-pinned"), false);
+  assert.equal(Zotero.errors.length, 0);
+});
+
+test("pins belong to their library; a trashed note keeps its pin, an erased one loses it", async () => {
+  let { explorer, Zotero, ids } = await opened({
+    libraries: [USER, { ...GROUP, editable: true }],
+    notes: [...NOTES, { note: "<h1>Note du groupe</h1>", libraryID: 2 }, { note: "<h1>Autre du groupe</h1>", libraryID: 2 }]
+  });
+  explorer.togglePin(ids[0]);
+  explorer.togglePin(ids[2]);
+  explorer.setLibrary(2);
+  await sleep(10);
+  assert.deepEqual(titles(explorer), ["Autre du groupe", "Note du groupe"]);
+  explorer.togglePin(ids[4]);
+  assert.deepEqual(titles(explorer), ["Note du groupe", "Autre du groupe"]);
+  assert.deepEqual(JSON.parse(Zotero.Prefs.get("noteExplorer.pins")), { 1: ["KEY" + ids[0], "KEY" + ids[2]], 2: ["KEY" + ids[4]] });
+
+  await Zotero.Items.trashTx([ids[0]]);
+  Zotero.eraseNote(ids[2]);
+  explorer.setLibrary(1);
+  await sleep(10);
+  assert.deepEqual(JSON.parse(Zotero.Prefs.get("noteExplorer.pins")), { 1: ["KEY" + ids[0]], 2: ["KEY" + ids[4]] });
+  Zotero.rows.get(ids[0]).deleted = false;
+  Zotero.Notifier.trigger("modify", "item", [ids[0]]);
+  await sleep(10);
+  assert.equal(titles(explorer)[0], "Carnet de bord", "restored from the trash, it is pinned again");
+  // A damaged preference is no reason to fail.
+  Zotero.Prefs.set("noteExplorer.pins", "{pas du json");
+  explorer.setLibrary(2);
+  await sleep(10);
+  assert.deepEqual(titles(explorer), ["Autre du groupe", "Note du groupe"]);
+  assert.equal(Zotero.errors.length, 0);
+});
+
+test("tag and exclusion filters work in the field, and stay out of a new note's title", async () => {
+  let { explorer, Zotero } = await opened({
+    notes: [
+      { note: "<h1>Lecture de mars</h1><p>brouillon</p>", tags: ["Lecture"] },
+      { note: "<h1>Lecture d’avril</h1><p>au propre</p>", tags: ["lecture", "À lire"] },
+      { note: "<h1>Archives</h1><p>une lecture</p>" }
+    ]
+  });
+  type(explorer, "#lect");
+  assert.deepEqual(titles(explorer), ["Lecture d’avril", "Lecture de mars"]);
+  assert.equal(explorer.count.textContent, "2 sur 3");
+  assert.equal(explorer.selectedID, null);
+  assert.equal(explorer.hint.hidden, true, "a filter alone is not the title of a note to create");
+  assert.equal(explorer.emptyTitle.textContent, "Tapez pour rechercher dans vos notes");
+  press(explorer.input, "Enter");
+  await sleep(20);
+  assert.equal(Zotero.rows.size, 3);
+
+  type(explorer, "lecture -brouillon -#lire");
+  assert.deepEqual(titles(explorer), ["Archives"]);
+  type(explorer, "#lect -brouillon Compte rendu");
+  assert.deepEqual(titles(explorer), []);
+  assert.equal(explorer.hint.hidden, false);
+  assert.equal(explorer.emptyTitle.textContent, "Aucune note n’est intitulée « Compte rendu »");
+  press(explorer.input, "Enter");
+  await sleep(60);
+  let created = [...Zotero.rows.values()].find(row => row.note.includes("Compte rendu"));
+  assert.equal(created.note, "<h1>Compte rendu</h1>\n<p></p>");
+  assert.equal(selectedTitle(explorer), "Compte rendu");
+  assert.equal(Zotero.errors.length, 0);
+});
+
+test("a note is copied as Markdown, with what the editor has not saved yet", async () => {
+  let { explorer, Zotero } = await opened({
+    notes: ["<h1>Carnet</h1><p>Un <strong>gras</strong> et un <a href=\"https://example.org\">lien</a>.</p><ul><li>un</li><li>deux</li></ul>"]
+  });
+  let item = menu(explorer, rows(explorer)[0]);
+  assert.equal(item("copy").getAttribute("label"), "Copier en Markdown");
+  await sleep(10);
+  await command(item("copy"));
+  assert.deepEqual(plain(Zotero.clipboard), ["# Carnet\n\nUn **gras** et un [lien](https://example.org).\n\n- un\n- deux"]);
+  assert.equal(explorer.count.textContent, "Note copiée en Markdown");
+  explorer.editor.frame.unsaved = "<h1>Carnet</h1><p>Phrase en cours</p>";
+  await command(item("copy"));
+  assert.equal(Zotero.clipboard[1], "# Carnet\n\nPhrase en cours");
+  assert.equal(Zotero.saves, 0, "copying writes nothing");
+  assert.equal(Zotero.errors.length, 0);
+});
+
+test("the Markdown of a note is converted to formatted text, and the conversion can be undone", async () => {
+  let raw = "<div data-schema-version=\"9\"><p># Titre brut</p><p>- un</p><p>- deux **gras**</p></div>";
+  let { explorer, Zotero, ids } = await opened({ notes: [raw, "<h1>Déjà en forme</h1><p>Rien à convertir.</p>"] });
+  let item = menu(explorer, rowOf(explorer, "# Titre brut"));
+  await sleep(10);
+  assert.equal(item("convert").getAttribute("label"), "Convertir le Markdown en texte mis en forme");
+  assert.equal(item("convert").disabled, false);
+  await command(item("convert"));
+  assert.equal(Zotero.rows.get(ids[0]).note, "<div data-schema-version=\"9\"><h1>Titre brut</h1><ul><li>un</li><li>deux <strong>gras</strong></li></ul></div>");
+  assert.equal(explorer.count.textContent, "Markdown converti");
+  assert.equal(selectedTitle(explorer), "Titre brut");
+  assert.equal(Zotero.DB.transactions, 1);
+
+  item = menu(explorer, rowOf(explorer, "Titre brut"));
+  assert.equal(item("convert").getAttribute("label"), "Annuler la conversion du Markdown");
+  await command(item("convert"));
+  assert.equal(Zotero.rows.get(ids[0]).note, raw);
+  assert.equal(explorer.count.textContent, "Conversion annulée");
+  assert.equal(menu(explorer, rowOf(explorer, "# Titre brut"))("convert").getAttribute("label"), "Convertir le Markdown en texte mis en forme");
+
+  // Once the converted note has been written in, its old text is no longer offered.
+  await command(menu(explorer, rowOf(explorer, "# Titre brut"))("convert"));
+  Zotero.editNote(ids[0], { note: Zotero.rows.get(ids[0]).note.replace("un", "un et demi") });
+  await sleep(10);
+  assert.equal(menu(explorer, rowOf(explorer, "Titre brut"))("convert").getAttribute("label"), "Convertir le Markdown en texte mis en forme");
+
+  let saves = Zotero.saves;
+  await command(menu(explorer, rowOf(explorer, "Déjà en forme"))("convert"));
+  assert.equal(explorer.count.textContent, "Aucun Markdown à convertir");
+  assert.equal(Zotero.saves, saves, "nothing is written when there is nothing to convert");
+  assert.equal(Zotero.errors.length, 0);
+});
+
+test("a converted note that is deleted leaves nothing to undo behind", async () => {
+  let { explorer, Zotero, ids } = await opened({ notes: ["<p># Brut</p><p>Texte.</p>", "<p>Autre</p>"] });
+  await command(menu(explorer, rowOf(explorer, "# Brut"))("convert"));
+  await sleep(10);
+  assert.equal(explorer.conversions.has(ids[0]), true);
+  Zotero.eraseNote(ids[0]);
+  await sleep(10);
+  assert.equal(explorer.conversions.size, 0);
+});
+
+test("the conversion starts from what the editor holds, and is refused in a read-only library", async () => {
+  let { explorer, Zotero, ids } = await opened({ notes: ["<p>Texte enregistré</p>"] });
+  let item = menu(explorer, rows(explorer)[0]);
+  await sleep(10);
+  explorer.editor.frame.unsaved = "<p>## Depuis l’éditeur</p>";
+  await command(item("convert"));
+  assert.equal(Zotero.rows.get(ids[0]).note, "<h2>Depuis l’éditeur</h2>");
+
+  let group = await opened({ libraries: [USER, GROUP], prefs: { libraryID: 2 }, notes: [{ note: "<p># Brut</p>", libraryID: 2 }] });
+  item = menu(group.explorer, rows(group.explorer)[0]);
+  await sleep(10);
+  assert.equal(item("convert").disabled, true);
+  await command(item("convert"));
+  assert.equal(group.Zotero.rows.get(group.ids[0]).note, "<p># Brut</p>");
+  assert.equal(item("pin").getAttribute("label"), "Épingler en tête de liste", "pinning needs no write access");
+  assert.equal(item("copy").disabled, false);
+});
+
+test("a main window that closes takes its tab with it without forgetting it", async () => {
+  let { explorer, tabs, Zotero, window } = await opened({ notes: NOTES });
+  // Zotero closes every tab of the window on its way out.
+  tabs.close(explorer.tab.id);
+  window.closed = true;
+  await sleep(10);
+  assert.equal(Zotero.Prefs.get("noteExplorer.tabOpen"), true);
+});
+
+test("a tab closed and reopened at once is still remembered as open", async () => {
+  let { explorer, tabs, Zotero } = await opened({ notes: NOTES });
+  tabs.close(explorer.tab.id);
+  explorer.open();
+  await sleep(10);
+  assert.equal(Zotero.Prefs.get("noteExplorer.tabOpen"), true);
+});
+
+test("a window announced before its tab bar is drawn is set up once the bar is there", async () => {
+  let { Zotero, windows, context, share } = bootstrap();
+  await context.startup({ rootURI: "root/", version: "0.3.0" });
+  share();
+  let second = createWindow(Zotero);
+  windows.push(second);
+  let bar = second.document.getElementById("tab-bar-container"), drawn = bar.elements[0];
+  drawn.remove();
+  let loading = context.onMainWindowLoad({ window: second });
+  await sleep(80);
+  assert.equal(second.ZoteroNoteExplorer, undefined, "nothing is added to a window that is not ready");
+  assert.equal(second.document.getElementById("znx-open"), null);
+  bar.append(drawn);
+  await loading;
+  assert.notEqual(second.document.getElementById("znx-open"), null);
+
+  // A window that closes while it is waited for is left alone.
+  let third = createWindow(Zotero);
+  third.document.getElementById("tab-bar-container").elements[0].remove();
+  let waiting = context.onMainWindowLoad({ window: third });
+  third.closed = true;
+  await waiting;
+  assert.equal(third.ZoteroNoteExplorer, undefined);
+  assert.equal(Zotero.errors.length, 0);
 });

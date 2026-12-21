@@ -3,14 +3,27 @@ var scope;
 
 async function startup({ rootURI, version }) {
   scope = { Zotero, Services, rootURI, version };
-  for (let file of ["strings.js", "search.js", "store.js", "explorer.js"]) {
+  for (let file of ["strings.js", "search.js", "markdown.js", "store.js", "explorer.js"]) {
     Services.scriptloader.loadSubScript(rootURI + file, scope);
   }
   for (let window of Zotero.getMainWindows()) await onMainWindowLoad({ window });
 }
 
+// A main window opened later is announced before it has drawn its tab bar,
+// and a tab added then is left without content.
+async function tabBarReady(window) {
+  for (let tries = 0; tries < 400; tries++) {
+    if (window.closed) return false;
+    let bar = window.document.getElementById("tab-bar-container");
+    if (!bar || bar.querySelector(".tab")) return true;
+    await Zotero.Promise.delay(25);
+  }
+  return false;
+}
+
 async function onMainWindowLoad({ window }) {
   await window.Zotero?.uiReadyPromise;
+  if (!await tabBarReady(window)) return;
   if (!scope || window.closed || window.ZoteroNoteExplorer) return;
   try {
     let controller = new scope.NoteExplorer(window, scope.rootURI, scope.version);

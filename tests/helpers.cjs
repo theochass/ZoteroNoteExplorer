@@ -16,7 +16,34 @@ function defaultPrefs() {
 // A miniature library database answering the two queries NoteStore sends.
 function createZotero({ libraries = [{ libraryID: 1, libraryType: "user", name: "My Library", editable: true }] } = {}) {
   let rows = new Map(), nextID = 1, observers = new Map(), nextObserver = 1;
-  let prefs = defaultPrefs(), errors = [], queries = [];
+  let prefs = defaultPrefs(), errors = [], queries = [], items = new Map();
+  // An item as Zotero hands it out: one object per item, whose note text is
+  // only there once the item's data has been loaded.
+  let itemFor = id => {
+    let row = rows.get(id);
+    if (!row) return false;
+    if (!items.has(id)) {
+      items.set(id, {
+        id, libraryID: row.libraryID, key: row.key, loaded: !Zotero.unloadedLibraries.has(row.libraryID),
+        isEditable: () => !!Zotero.Libraries.get(row.libraryID)?.editable,
+        getNote() {
+          if (!this.loaded) throw new Error(`'note' not loaded for item (${id})`);
+          return this.pending ?? rows.get(id).note;
+        },
+        setNote(html) {
+          this.pending = html;
+          return html !== rows.get(id).note;
+        },
+        async save() {
+          if (this.pending === undefined) return;
+          let note = this.pending;
+          delete this.pending;
+          Zotero.editNote(id, { note, modified: stamp(Date.UTC(2027, 0, 1) + Zotero.saves++ * 60000) });
+        }
+      });
+    }
+    return items.get(id);
+  };
   let stamp = time => new Date(time).toISOString().slice(0, 19).replace("T", " ");
   let inScope = (row, sql, params) => {
     if (row.libraryID !== params[0] || row.type !== "note" || row.parentID != null || row.deleted) return false;
@@ -24,10 +51,16 @@ function createZotero({ libraries = [{ libraryID: 1, libraryType: "user", name: 
     return !only || only[1].split(",").map(Number).includes(row.id);
   };
   let Zotero = {
-    locale: "fr-FR", isMac: true, rtl: false, errors, queries, rows,
+    locale: "fr-FR", isMac: true, rtl: false, errors, queries, rows, saves: 0, clipboard: [],
+    // Libraries whose items Zotero has not read yet this session.
+    unloadedLibraries: new Set(),
+    Promise: { delay: ms => new Promise(resolve => setTimeout(resolve, ms)) },
     logError(error) { errors.push(error); },
     ItemTypes: { getID: name => (name === "note" ? 28 : 1) },
-    Utilities: { randomString: (length = 8) => "abcdefgh".slice(0, length) + (nextID++).toString(36) },
+    Utilities: {
+      randomString: (length = 8) => "abcdefgh".slice(0, length) + (nextID++).toString(36),
+      Internal: { copyTextToClipboard(text) { Zotero.clipboard.push(text); } }
+    },
     Prefs: {
       writes: [],
       get: name => prefs.get(name),
@@ -39,8 +72,14 @@ function createZotero({ libraries = [{ libraryID: 1, libraryType: "user", name: 
       get: id => libraries.find(library => library.libraryID === id)
     },
     DB: {
-      async queryAsync(sql, params) {
+      transactions: 0,
+      async executeTransaction(work) {
+        this.transactions++;
+        return work();
+      },
+      async queryAsync(sql, params, options) {
         queries.push(sql);
+        if (options?.noCache) this.uncached = (this.uncached || 0) + 1;
         let scope = [...rows.values()].filter(row => inScope(row, sql, params));
         if (sql.startsWith("SELECT IT.itemID")) {
           return scope.flatMap(row => (row.tags || []).map(name => ({ id: row.id, name })));
@@ -61,10 +100,14 @@ function createZotero({ libraries = [{ libraryID: 1, libraryType: "user", name: 
       get count() { return observers.size; }
     },
     Items: {
-      async getAsync(id) {
-        let row = rows.get(id);
-        if (!row) return false;
-        return { id, libraryID: row.libraryID, isEditable: () => !!Zotero.Libraries.get(row.libraryID)?.editable, getNote: () => row.note };
+      async getAsync(id) { return itemFor(id); },
+      get(id) { return itemFor(id); },
+      async loadDataTypes(list) {
+        for (let item of list) item.loaded = true;
+      },
+      getIDFromLibraryAndKey(libraryID, key) {
+        let row = [...rows.values()].find(candidate => candidate.libraryID === libraryID && candidate.key === key);
+        return row ? row.id : false;
       },
       async trashTx(ids) {
         for (let id of ids) rows.get(id).deleted = true;
@@ -247,26 +290,41 @@ class FakeEditor extends FakeNode {
   constructor(document) {
     super(document, "note-editor");
     this.mode = "view";
-    this.item = null;
+    this.shown = null;
     this.focused = 0;
     this.destroyed = 0;
     // The frame that holds the note's text, with what the explorer reaches into.
     let frame = this.frame = new FakeNode(document, "iframe");
     frame.setAttribute("id", "editor-view");
     frame.browsingContext = { textZoom: 1 };
-    let content = { nodeName: "DIV" };
+    // The note's text: a title and the empty paragraph under it.
+    let last = { nodeName: "P", textContent: "", childNodes: [{ nodeName: "BR" }] };
+    let content = { nodeName: "DIV", lastElementChild: last };
     frame.caret = [];
-    frame.contentDocument = { activeElement: content, querySelector: selector => (selector === ".ProseMirror" ? content : null) };
+    frame.inserted = [];
+    frame.contentDocument = {
+      activeElement: content, querySelector: selector => (selector === ".ProseMirror" ? content : null),
+      execCommand: (command, ui, value) => frame.inserted.push([command, value])
+    };
     frame.contentWindow = {
       innerWidth: 480, innerHeight: 400,
+      // What the editor holds that is not saved yet, when a test says so.
+      getDataSync: () => (frame.unsaved == null ? null : { html: frame.unsaved }),
       getSelection: () => ({
-        selectAllChildren: node => frame.caret.push(node === content ? "all" : "?"),
-        collapseToEnd: () => frame.caret.push("end")
+        collapse: (node, offset) => frame.caret.push([node === last ? "last block" : "?", offset])
       })
     };
     this.append(frame);
   }
+  get item() { return this.shown; }
+  // As Zotero's editor does, this reads the note's text at once.
+  set item(value) {
+    value?.getNote();
+    this.shown = value;
+  }
   async focus() {
+    if (this.focusDelay) await sleep(this.focusDelay);
+    if (this.stuck) await new Promise(() => {});
     this.focused++;
     super.focus();
   }
@@ -291,6 +349,9 @@ function createWindow(Zotero) {
   make("toolbarbutton", "zotero-tb-tabs-menu", toolbar);
   make("keyset", "mainKeyset", document.documentElement);
   make("menupopup", "menu_ToolsPopup", document.documentElement).append(make("menuitem", "menu_addons"));
+  // Zotero draws its tabs here; a plugin can only add a tab once it has.
+  make("div", "tab-bar-container", document.documentElement).append(Object.assign(new FakeNode(document, "div"), {}));
+  document.getElementById("tab-bar-container").elements[0].setAttribute("class", "tab");
   let deck = make("deck", "tabs-deck", document.documentElement);
   make("tab-content", "zotero-pane", deck);
 
@@ -341,7 +402,7 @@ function createWindow(Zotero) {
 }
 
 // The plugin's scripts, loaded as bootstrap.js loads them.
-function loadPlugin(Zotero, files = ["strings.js", "search.js", "store.js", "explorer.js"]) {
+function loadPlugin(Zotero, files = ["strings.js", "search.js", "markdown.js", "store.js", "explorer.js"]) {
   let scope = vm.createContext({ Zotero, Services: { prompt: { confirm: () => true } }, console });
   for (let file of files) vm.runInContext(fs.readFileSync(path.join(ROOT, file), "utf8"), scope, { filename: file });
   return scope;

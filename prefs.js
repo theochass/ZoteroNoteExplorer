@@ -6,6 +6,7 @@ pref("extensions.zotero.noteExplorer.noteZoom", 100);
 pref("extensions.zotero.noteExplorer.listWidth", 320);
 pref("extensions.zotero.noteExplorer.listHeight", 220);
 pref("extensions.zotero.noteExplorer.libraryID", 0);
+pref("extensions.zotero.noteExplorer.pins", "");
 pref("extensions.zotero.noteExplorer.tabOpen", false);
 pref("extensions.zotero.noteExplorer.tabActive", false);
 pref("extensions.zotero.noteExplorer.shortcutKey", "E");

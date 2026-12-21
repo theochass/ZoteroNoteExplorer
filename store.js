@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* In-memory copy of one library's standalone notes, kept current through Zotero's notifier. */
 var NoteStore = class NoteStore {
+  // Longest stretch of work, in milliseconds, before giving the window a turn.
+  static SLICE = 12;
+
   constructor(libraryID, onChange) {
     this.libraryID = libraryID;
     this.onChange = onChange;
@@ -31,26 +34,38 @@ var NoteStore = class NoteStore {
       + " AND I.itemID NOT IN (SELECT itemID FROM deletedItems)";
     if (ids) scope += ` AND I.itemID IN (${ids.join(",")})`;
     let params = [this.libraryID, Zotero.ItemTypes.getID("note")];
+    // A query that names its items is used once: Zotero need not keep it prepared.
+    let options = ids ? { noCache: true } : undefined;
     let rows = await Zotero.DB.queryAsync(
       "SELECT I.itemID AS id, I.key AS key, I.dateAdded AS added, I.dateModified AS modified, N.note AS note"
-        + ` FROM items I JOIN itemNotes N ON N.itemID = I.itemID WHERE ${scope}`, params);
+        + ` FROM items I JOIN itemNotes N ON N.itemID = I.itemID WHERE ${scope}`, params, options);
     let tagRows = await Zotero.DB.queryAsync(
       "SELECT IT.itemID AS id, T.name AS name FROM itemTags IT JOIN tags T ON T.tagID = IT.tagID"
         + ` WHERE IT.itemID IN (SELECT I.itemID FROM items I JOIN itemNotes N ON N.itemID = I.itemID WHERE ${scope})`,
-      params);
+      params, options);
     let tags = new Map();
     for (let row of tagRows || []) {
       if (!tags.has(row.id)) tags.set(row.id, []);
       tags.get(row.id).push(row.name);
     }
-    return (rows || []).map(row => NoteSearch.entry({
-      id: row.id,
-      key: row.key,
-      note: row.note,
-      added: NoteSearch.sqlToTime(row.added),
-      modified: NoteSearch.sqlToTime(row.modified),
-      tags: tags.get(row.id) || []
-    }));
+    let entries = [], since = Date.now();
+    for (let row of rows || []) {
+      entries.push(NoteSearch.entry({
+        id: row.id,
+        key: row.key,
+        note: row.note,
+        added: NoteSearch.sqlToTime(row.added),
+        modified: NoteSearch.sqlToTime(row.modified),
+        tags: tags.get(row.id) || []
+      }));
+      // Thousands of long notes take a while to prepare: let Zotero breathe.
+      if (Date.now() - since > NoteStore.SLICE) {
+        await Zotero.Promise.delay(0);
+        if (this.dead) return [];
+        since = Date.now();
+      }
+    }
+    return entries;
   }
 
   load() {

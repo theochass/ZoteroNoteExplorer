@@ -82,13 +82,16 @@ test("an entry splits the title from the text and indexes tags", () => {
 });
 
 test("a query is words to find together, with quoted phrases", () => {
-  assert.deepEqual(plain(S.parseQuery("  Cité  BARBARES ")), { terms: ["barbares", "cite"], key: "cite barbares" });
+  let words = plain(S.parseQuery("  Cité  BARBARES "));
+  assert.deepEqual([words.terms, words.key, words.title, words.active], [["barbares", "cite"], "cite barbares", "Cité BARBARES", true]);
   assert.deepEqual(plain(S.parseQuery('"la grande ville" paris')).terms, ["la grande ville", "paris"]);
   assert.deepEqual(plain(S.parseQuery("«la cité» “et” „les„")).terms, ["la cite", "les", "et"]);
   assert.deepEqual(plain(S.parseQuery('"non fermée')).terms, ["non fermee"]);
   assert.deepEqual(plain(S.parseQuery("mot mot MOT")).terms, ["mot"]);
-  assert.deepEqual(plain(S.parseQuery("")), { terms: [], key: "" });
-  assert.deepEqual(plain(S.parseQuery(' "" ')), { terms: [], key: "" });
+  for (let nothing of ["", ' "" ', "   "]) {
+    let query = plain(S.parseQuery(nothing));
+    assert.deepEqual([query.terms, query.key, query.active], [[], "", false]);
+  }
   assert.equal(S.parseQuery("« Mamie").key, "mamie");
 });
 
@@ -125,9 +128,9 @@ test("search filters, ranks, sorts and proposes the note to select", () => {
   assert.equal(S.search(entries, S.parseQuery("")).best, null);
   assert.deepEqual(ids("introuvable"), []);
   // A pinned note stays listed although it no longer matches.
-  assert.deepEqual(ids("maree", { pinID: 3 }), [2, 4, 3, 1]);
-  assert.deepEqual(ids("introuvable", { pinID: 3 }), [3]);
-  assert.equal(S.search(entries, S.parseQuery("introuvable"), { pinID: 3 }).best, null);
+  assert.deepEqual(ids("maree", { keepID: 3 }), [2, 4, 3, 1]);
+  assert.deepEqual(ids("introuvable", { keepID: 3 }), [3]);
+  assert.equal(S.search(entries, S.parseQuery("introuvable"), { keepID: 3 }).best, null);
 });
 
 test("an exact title wins over longer titles with the same beginning", () => {
@@ -238,9 +241,9 @@ test("a list kept in order gives the same results as sorting at every search", (
       assert.notEqual(ordered, before, "the previous list is left as it was");
       assert.deepEqual(ids(ordered), ids(Array.from(notes.values()).sort(compare)), `${sort}, step ${step}`);
       for (let text of ["", "e", "carnet", "note 1", "zz"]) {
-        let query = S.parseQuery(text), pinID = pick([...notes.keys()]);
-        let kept = S.search(ordered, query, { pinID, sorted: true });
-        let fresh = S.search(notes.values(), query, { sort, collator, pinID });
+        let query = S.parseQuery(text), keepID = pick([...notes.keys()]);
+        let kept = S.search(ordered, query, { keepID, sorted: true });
+        let fresh = S.search(notes.values(), query, { sort, collator, keepID });
         assert.deepEqual(ids(kept.items), ids(fresh.items), `${sort}, step ${step}, "${text}"`);
         assert.equal(kept.best, fresh.best);
       }
@@ -302,7 +305,7 @@ test("the excerpt of a very long note costs neither time nor memory", () => {
   assert.equal(found.text.slice(...found.ranges[0]), "aiguille");
   assert.ok(elapsed < 250, `took ${elapsed.toFixed(0)} ms`);
   let own = Object.keys(entry).filter(name => Array.isArray(entry[name]) || (entry[name] && typeof entry[name] === "object"));
-  assert.deepEqual(own, ["tags"], "no map of the note is kept");
+  assert.deepEqual(own, ["tags", "tagKeys"], "no map of the note is kept");
 });
 
 test("sorting by title ignores quotation marks and leading punctuation", () => {
@@ -311,4 +314,117 @@ test("sorting by title ignores quotation marks and leading punctuation", () => {
     .map((title, index) => note(index + 1, `<h1>${title}</h1>`));
   let sorted = S.search(entries, S.parseQuery(""), { sort: "title", collator }).items.map(entry => entry.title);
   assert.deepEqual(plain(sorted), ["“Atlas”", "(brouillon) Marées", "Écrire", "Note 2", "Note 10", "…suite", "« Tout est note »", "Zotero"]);
+});
+
+test("a word after - must be absent, #word asks for a tag and -#word forbids one", () => {
+  let query = plain(S.parseQuery("idée -brouillon #lect -#arch"));
+  assert.deepEqual([query.terms, query.excluded, query.tags, query.excludedTags], [["idee"], ["brouillon"], ["lect"], ["arch"]]);
+  assert.deepEqual([query.title, query.key, query.active], ["idée", "idee", true]);
+  let phrases = plain(S.parseQuery('#"À lire" «carnet de bord» -"en cours"'));
+  assert.deepEqual([phrases.terms, phrases.excluded, phrases.tags], [["carnet de bord"], ["en cours"], ["a lire"]]);
+  assert.equal(phrases.title, "«carnet de bord»");
+  let only = plain(S.parseQuery("#lecture"));
+  assert.deepEqual([only.terms, only.tags, only.title, only.key, only.active], [[], ["lecture"], "", "", true]);
+  assert.deepEqual(plain(S.parseQuery("a -b -b #c #c")).excluded, ["b"]);
+  assert.equal(S.parseQuery("  a   -b  c ").title, "a c");
+});
+
+test("the filter signs only count at the start of a word, and in quotes they are text", () => {
+  let parts = text => {
+    let query = plain(S.parseQuery(text));
+    return [query.terms, query.excluded, query.tags, query.excludedTags];
+  };
+  assert.deepEqual(parts("peut-être c#"), [["peut-etre", "c#"], [], [], []]);
+  assert.deepEqual(parts("Paris - Lyon"), [["paris", "lyon", "-"], [], [], []]);
+  assert.deepEqual(parts("# Mon titre"), [["titre", "mon", "#"], [], [], []]);
+  assert.equal(S.parseQuery("# Mon titre").title, "# Mon titre");
+  assert.deepEqual(parts('"#1 priorité" "-x"'), [["#1 priorite", "-x"], [], [], []]);
+  // A typographic dash is punctuation, not the sign that leaves a word out.
+  assert.deepEqual(parts("—suite"), [["-suite"], [], [], []]);
+  // "-#" is a tag being typed: it filters nothing yet.
+  assert.equal(S.parseQuery("-#").active, false);
+  assert.deepEqual(parts("-#a"), [[], [], [], ["a"]]);
+});
+
+test("filters narrow the notes without changing how the rest is ranked", () => {
+  let entries = [
+    note(1, "<h1>Lecture de mars</h1><p>brouillon à reprendre</p>", { tags: ["Lecture", "À lire"], modified: 4 }),
+    note(2, "<h1>Lecture d’avril</h1><p>au propre</p>", { tags: ["lecture"], modified: 3 }),
+    note(3, "<h1>Archives</h1><p>lecture rapide</p>", { tags: ["Archive"], modified: 2 }),
+    note(4, "<h1>Sans marqueur</h1><p>lecture</p>", { modified: 1 })
+  ];
+  let ids = (text, options) => plain(S.search(entries, S.parseQuery(text), options).items.map(entry => entry.id));
+  assert.deepEqual(ids("lecture"), [1, 2, 3, 4]);
+  assert.deepEqual(ids("lecture -brouillon"), [2, 3, 4]);
+  assert.deepEqual(ids("#lect"), [1, 2]);
+  assert.deepEqual(ids("#LECTURE"), [1, 2]);
+  assert.deepEqual(ids("#lire"), [1]);
+  assert.deepEqual(ids('#"a lire"'), [1]);
+  assert.deepEqual(ids("-#lect"), [3, 4]);
+  assert.deepEqual(ids("lecture -#arch -brouillon"), [2, 4]);
+  assert.deepEqual(ids("-lecture"), []);
+  assert.deepEqual(ids("#absent"), []);
+  // Filters alone select no note; with words, the title that starts with them is proposed.
+  assert.equal(S.search(entries, S.parseQuery("#lect")).best, null);
+  assert.equal(S.search(entries, S.parseQuery("#lect lecture d’a")).best, 2);
+  // The note being written stays listed whatever the filters say.
+  assert.deepEqual(ids("#lect", { keepID: 4 }), [1, 2, 4]);
+  // Words are not looked for in the tags' place, and tags still count as text.
+  assert.deepEqual(ids("archive"), [3]);
+});
+
+test("pinned notes stay on top in every order, and within each rank when searching", () => {
+  let entries = [
+    note(1, "<h1>Alpha</h1><p>un</p>", { key: "A", modified: 1, added: 3 }),
+    note(2, "<h1>Beta</h1><p>alpha en passant</p>", { key: "B", modified: 3, added: 1 }),
+    note(3, "<h1>Alpha bis</h1><p>trois</p>", { key: "C", modified: 2, added: 2 })
+  ];
+  let ids = (text, sort, keys) => plain(S.search(entries, S.parseQuery(text), { sort, pinned: new Set(keys) }).items.map(entry => entry.id));
+  assert.deepEqual(ids("", "modified", []), [2, 3, 1]);
+  assert.deepEqual(ids("", "modified", ["A"]), [1, 2, 3]);
+  assert.deepEqual(ids("", "added", ["B"]), [2, 1, 3]);
+  assert.deepEqual(ids("", "title", ["B"]), [2, 1, 3]);
+  assert.deepEqual(ids("", "title", ["B", "C"]), [3, 2, 1]);
+  // The exact title still comes first; a pin only orders notes of equal rank.
+  assert.deepEqual(ids("alpha", "modified", ["C", "B"]), [1, 3, 2]);
+  assert.deepEqual(ids("alpha", "title", ["B"]), [1, 3, 2]);
+  // A list kept in order follows a pin through reorder().
+  let pinned = new Set(), compare = S.comparator("modified", null, pinned);
+  let ordered = [...entries].sort(compare);
+  pinned.add("A");
+  ordered = S.reorder(ordered, [entries[0]], [1], compare);
+  assert.deepEqual(plain(ordered.map(entry => entry.id)), [1, 2, 3]);
+});
+
+test("a highlight takes whole the character inside which a match ends", () => {
+  let marked = (title, text) => {
+    let found = S.title(note(1, `<h1>${title}</h1>`), S.parseQuery(text));
+    return plain(found.ranges.map(([start, end]) => found.text.slice(start, end)));
+  };
+  assert.deepEqual(marked("Cœur de pierre", "co"), ["Cœ"]);
+  assert.deepEqual(marked("Cœur de pierre", "o"), ["œ"]);
+  assert.deepEqual(marked("Straße", "stras"), ["Straß"]);
+  assert.deepEqual(marked("La ﬁn", "f"), ["ﬁ"]);
+  assert.deepEqual(marked("Cœur", "coeur"), ["Cœur"]);
+});
+
+test("the final sigma is the letter sigma", () => {
+  assert.equal(S.fold("ΟΔΟΣ"), S.fold("οδος"));
+  assert.ok(S.tier(note(1, "<h1>ΟΔΟΣ</h1>"), S.parseQuery("οδος")) >= 0);
+  assert.ok(S.tier(note(1, "<h1>οδός</h1>"), S.parseQuery("ΟΔΟΣ")) >= 0);
+});
+
+test("a > inside an attribute does not leak markup into the text", () => {
+  assert.equal(S.htmlToText('<p><a href="http://x/?a>b" title="x > y">lien</a> texte</p>'), "lien texte");
+  assert.equal(S.htmlToText("<p title='a>b'>un</p><p data-x=\"<p>\">deux</p>"), "un\ndeux");
+  // A stray quotation mark in a tag does not swallow what follows.
+  assert.equal(S.htmlToText("<p data-x=it's>Bonjour</p><p>suite</p>"), "Bonjour\nsuite");
+  assert.equal(S.htmlToText("<p>l'été, \"dit-il\"</p>"), "l'été, \"dit-il\"");
+});
+
+test("clip shortens a text for display without cutting a character in two", () => {
+  assert.equal(S.clip("court", 80), "court");
+  assert.equal(S.clip("a".repeat(100), 80), "a".repeat(80) + "…");
+  assert.equal(S.clip("a".repeat(79) + "🎉suite", 80), "a".repeat(79) + "🎉…");
+  assert.equal(S.decode("Tom &amp; Jerry &#233;t&eacute; &inconnu;"), "Tom & Jerry été &inconnu;");
 });

@@ -147,3 +147,37 @@ test("a failed read is logged and does not block later ones", async () => {
   assert.equal(store.notes.get(id).title, "Trois");
   assert.equal(Zotero.errors.length, 2);
 });
+
+test("a query that names its items is not kept prepared by Zotero", async () => {
+  let { Zotero, store } = setup();
+  let id = Zotero.addNote("<h1>Un</h1>", { notify: false });
+  await store.load();
+  assert.equal(Zotero.DB.uncached, undefined, "the query of a whole library is the same every time");
+  Zotero.editNote(id, { note: "<h1>Un bis</h1>" });
+  await sleep(5);
+  assert.equal(Zotero.DB.uncached, 2);
+});
+
+test("a long load is cut into slices, and stops if the store is destroyed meanwhile", async () => {
+  let Zotero = createZotero();
+  let { NoteStore } = loadPlugin(Zotero, ["search.js", "store.js"]);
+  // Every note is a slice of its own.
+  NoteStore.SLICE = -1;
+  for (let index = 0; index < 40; index++) Zotero.addNote(`<h1>Note ${index}</h1>`, { notify: false });
+  let changes = [], pauses = 0, delay = Zotero.Promise.delay;
+  Zotero.Promise.delay = ms => { pauses++; return delay(ms); };
+  let store = new NoteStore(1, change => changes.push(change));
+  await store.load();
+  assert.equal(store.notes.size, 40);
+  assert.equal(pauses, 40);
+  assert.equal(changes.length, 1);
+
+  let other = new NoteStore(1, change => changes.push(change));
+  let loading = other.load();
+  await sleep(2);
+  other.destroy();
+  await loading;
+  assert.equal(other.loaded, false);
+  assert.equal(changes.length, 1, "a destroyed store reports nothing");
+  assert.equal(Zotero.errors.length, 0);
+});
