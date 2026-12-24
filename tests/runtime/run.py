@@ -32,7 +32,11 @@ user_pref("devtools.debugger.prompt-connection", false);
 user_pref("devtools.chrome.enabled", true);
 user_pref("app.update.enabled", false);
 user_pref("browser.shell.checkDefaultBrowser", false);
-// No request leaves the computer: everything but this machine goes to a port nobody answers on.
+// No request leaves the computer: everything goes to a port nobody answers on, Zotero is not
+// allowed to go around it for its own requests, and it does not look for plugin updates.
+user_pref("network.proxy.failover_direct", false);
+user_pref("extensions.update.enabled", false);
+user_pref("extensions.update.autoUpdateDefault", false);
 user_pref("network.proxy.type", 1);
 user_pref("network.proxy.http", "127.0.0.1");
 user_pref("network.proxy.http_port", 9);
